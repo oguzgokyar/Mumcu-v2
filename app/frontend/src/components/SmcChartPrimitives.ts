@@ -122,11 +122,21 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
 
       ctx.save();
 
-      // 1. SMC KATMANLARI (Dolgulu FVG, Dolgulu OB, Etiketli BOS/CHoCH, Likidite)
+      // 1. STRATEJİ KATMANLARI (Dolgulu FVG, Dolgulu OB, Etiketli BOS/CHoCH, Likidite)
+      const dashFor = (style?: 'solid' | 'dashed' | 'dotted', fallback: number[] = []): number[] => {
+        if (style === 'solid') return [];
+        if (style === 'dashed') return [4, 3];
+        if (style === 'dotted') return [2, 3];
+        return fallback;
+      };
+
       if (st.overlays) {
-        // 1A. FVG Kutuları
+        // 1A. FVG Kutuları (önce context, sonra primary çizilir)
         if (st.layers.fvg) {
-          for (const f of st.overlays.fvgs.slice(-10)) {
+          const orderedFvgs = [...st.overlays.fvgs.slice(-10)].sort((a, b) =>
+            a.role === 'primary' ? 1 : b.role === 'primary' ? -1 : 0
+          );
+          for (const f of orderedFvgs) {
             const xr = clampX(f.start_time, f.end_time);
             const yTop = yOf(f.top);
             const yBot = yOf(f.bottom);
@@ -136,33 +146,70 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
             const height = Math.max(2, Math.abs(yBot - yTop));
 
             const isBull = f.direction === 'bullish';
-            ctx.fillStyle = f.mitigated
-              ? 'rgba(168, 85, 247, 0.05)'
-              : isBull
-                ? 'rgba(168, 85, 247, 0.14)'
-                : 'rgba(217, 70, 239, 0.14)';
-            ctx.strokeStyle = f.mitigated
-              ? 'rgba(168, 85, 247, 0.25)'
-              : isBull
-                ? 'rgba(168, 85, 247, 0.65)'
-                : 'rgba(217, 70, 239, 0.65)';
-            ctx.lineWidth = 1;
-            ctx.setLineDash(f.mitigated ? [2, 3] : [4, 3]);
+            const isPrimary = f.role === 'primary';
+            const isContext = f.role === 'context';
+
+            ctx.fillStyle =
+              f.fill_color ??
+              (f.mitigated
+                ? 'rgba(168, 85, 247, 0.04)'
+                : isPrimary
+                  ? isBull
+                    ? 'rgba(168, 85, 247, 0.22)'
+                    : 'rgba(217, 70, 239, 0.22)'
+                  : isContext
+                    ? isBull
+                      ? 'rgba(168, 85, 247, 0.08)'
+                      : 'rgba(217, 70, 239, 0.08)'
+                    : isBull
+                      ? 'rgba(168, 85, 247, 0.14)'
+                      : 'rgba(217, 70, 239, 0.14)');
+            ctx.strokeStyle =
+              f.border_color ??
+              (f.mitigated
+                ? 'rgba(168, 85, 247, 0.22)'
+                : isPrimary
+                  ? isBull
+                    ? 'rgba(192, 132, 252, 0.95)'
+                    : 'rgba(232, 121, 249, 0.95)'
+                  : isContext
+                    ? 'rgba(168, 85, 247, 0.4)'
+                    : isBull
+                      ? 'rgba(168, 85, 247, 0.65)'
+                      : 'rgba(217, 70, 239, 0.65)');
+            ctx.lineWidth = f.line_width ?? (isPrimary ? 1.6 : 1);
+            ctx.setLineDash(dashFor(f.line_style, f.mitigated ? [2, 3] : isPrimary ? [] : [4, 3]));
             ctx.fillRect(x1, top, x2 - x1, height);
             ctx.strokeRect(x1, top, x2 - x1, height);
             ctx.setLineDash([]);
 
             if (!f.mitigated && x2 - x1 > 28) {
-              ctx.font = '600 9px "JetBrains Mono", monospace';
-              ctx.fillStyle = 'rgba(216, 180, 254, 0.85)';
-              ctx.fillText(f.label, x1 + 4, top + Math.min(11, height / 2 + 3));
+              if (isPrimary) {
+                drawPill(
+                  ctx,
+                  f.label,
+                  x2 - 4,
+                  top + Math.min(10, height / 2),
+                  'rgba(15, 23, 42, 0.9)',
+                  '#e9d5ff',
+                  'rgba(192, 132, 252, 0.85)',
+                  'right'
+                );
+              } else {
+                ctx.font = '600 9px "JetBrains Mono", monospace';
+                ctx.fillStyle = isContext ? 'rgba(216, 180, 254, 0.55)' : 'rgba(216, 180, 254, 0.85)';
+                ctx.fillText(f.label, x1 + 4, top + Math.min(11, height / 2 + 3));
+              }
             }
           }
         }
 
-        // 1B. Order Block Kutuları
+        // 1B. Order Block Kutuları (önce context, sonra primary çizilir)
         if (st.layers.ob) {
-          for (const ob of st.overlays.obs.slice(-8)) {
+          const orderedObs = [...st.overlays.obs.slice(-8)].sort((a, b) =>
+            a.role === 'primary' ? 1 : b.role === 'primary' ? -1 : 0
+          );
+          for (const ob of orderedObs) {
             const xr = clampX(ob.start_time, ob.end_time);
             const yTop = yOf(ob.top);
             const yBot = yOf(ob.bottom);
@@ -171,46 +218,97 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
             const top = Math.min(yTop, yBot);
             const height = Math.max(2, Math.abs(yBot - yTop));
             const isBull = ob.direction === 'bullish';
+            const isPrimary = ob.role === 'primary';
+            const isContext = ob.role === 'context';
 
-            ctx.fillStyle = ob.mitigated
-              ? 'rgba(6, 182, 212, 0.04)'
-              : isBull
-                ? 'rgba(6, 182, 212, 0.16)'
-                : 'rgba(249, 115, 22, 0.16)';
-            ctx.strokeStyle = ob.mitigated
-              ? 'rgba(100, 116, 139, 0.25)'
-              : isBull
-                ? 'rgba(6, 182, 212, 0.8)'
-                : 'rgba(249, 115, 22, 0.8)';
-            ctx.lineWidth = ob.mitigated ? 1 : 1.25;
+            ctx.fillStyle =
+              ob.fill_color ??
+              (ob.mitigated
+                ? 'rgba(6, 182, 212, 0.04)'
+                : isPrimary
+                  ? isBull
+                    ? 'rgba(6, 182, 212, 0.24)'
+                    : 'rgba(249, 115, 22, 0.24)'
+                  : isContext
+                    ? isBull
+                      ? 'rgba(6, 182, 212, 0.08)'
+                      : 'rgba(249, 115, 22, 0.08)'
+                    : isBull
+                      ? 'rgba(6, 182, 212, 0.16)'
+                      : 'rgba(249, 115, 22, 0.16)');
+            ctx.strokeStyle =
+              ob.border_color ??
+              (ob.mitigated
+                ? 'rgba(100, 116, 139, 0.25)'
+                : isPrimary
+                  ? isBull
+                    ? 'rgba(34, 211, 238, 0.95)'
+                    : 'rgba(251, 146, 60, 0.95)'
+                  : isContext
+                    ? isBull
+                      ? 'rgba(6, 182, 212, 0.42)'
+                      : 'rgba(249, 115, 22, 0.42)'
+                    : isBull
+                      ? 'rgba(6, 182, 212, 0.8)'
+                      : 'rgba(249, 115, 22, 0.8)');
+            ctx.lineWidth = ob.line_width ?? (isPrimary ? 1.7 : ob.mitigated ? 1 : 1.15);
+            ctx.setLineDash(dashFor(ob.line_style, isPrimary ? [] : isContext ? [4, 3] : []));
             ctx.fillRect(x1, top, x2 - x1, height);
             ctx.strokeRect(x1, top, x2 - x1, height);
+            ctx.setLineDash([]);
 
             if (!ob.mitigated && x2 - x1 > 28) {
-              ctx.font = '600 9px "JetBrains Mono", monospace';
-              ctx.fillStyle = isBull ? 'rgba(103, 232, 249, 0.9)' : 'rgba(253, 186, 116, 0.9)';
-              ctx.fillText(ob.label, x1 + 4, top + Math.min(11, height / 2 + 3));
+              if (isPrimary) {
+                drawPill(
+                  ctx,
+                  ob.label,
+                  x2 - 4,
+                  top + Math.min(10, height / 2),
+                  'rgba(15, 23, 42, 0.9)',
+                  isBull ? '#67e8f9' : '#fdba74',
+                  isBull ? 'rgba(34, 211, 238, 0.85)' : 'rgba(251, 146, 60, 0.85)',
+                  'right'
+                );
+              } else {
+                ctx.font = '600 9px "JetBrains Mono", monospace';
+                ctx.fillStyle = isContext
+                  ? isBull
+                    ? 'rgba(103, 232, 249, 0.55)'
+                    : 'rgba(253, 186, 116, 0.55)'
+                  : isBull
+                    ? 'rgba(103, 232, 249, 0.9)'
+                    : 'rgba(253, 186, 116, 0.9)';
+                ctx.fillText(ob.label, x1 + 4, top + Math.min(11, height / 2 + 3));
+              }
             }
           }
         }
 
         // 1C. BOS & CHoCH Kırılım Çizgileri
         if (st.layers.bos) {
-          for (const bc of st.overlays.bos_choch.slice(-10)) {
+          const orderedBos = [...st.overlays.bos_choch.slice(-10)].sort((a, b) =>
+            a.role === 'primary' ? 1 : b.role === 'primary' ? -1 : 0
+          );
+          for (const bc of orderedBos) {
             const xr = clampX(bc.start_time, bc.end_time);
             const y = yOf(bc.price);
             if (!xr || y === null || y < 0 || y > H) continue;
             const [x1, x2] = xr;
-            const color =
-              bc.kind === 'choch'
+            const isPrimary = bc.role === 'primary';
+            const isContext = bc.role === 'context';
+            const baseColor =
+              bc.color ??
+              (bc.kind === 'choch'
                 ? '#60a5fa'
                 : bc.direction === 'bullish'
                   ? '#34d399'
-                  : '#fbbf24';
+                  : '#fbbf24');
 
-            ctx.strokeStyle = color;
-            ctx.lineWidth = 1.2;
-            ctx.setLineDash([4, 3]);
+            ctx.save();
+            if (isContext) ctx.globalAlpha = 0.52;
+            ctx.strokeStyle = baseColor;
+            ctx.lineWidth = bc.line_width ?? (isPrimary ? 1.8 : 1.1);
+            ctx.setLineDash(dashFor(bc.line_style, isPrimary ? [] : [4, 3]));
             ctx.beginPath();
             ctx.moveTo(x1, y);
             ctx.lineTo(x2, y);
@@ -219,32 +317,63 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
 
             if (x2 - x1 > 24) {
               const midX = (x1 + x2) / 2;
-              drawPill(ctx, bc.label, midX, y - 9, 'rgba(10, 15, 26, 0.88)', color, color, 'center');
+              drawPill(
+                ctx,
+                bc.label,
+                midX,
+                y - 9,
+                isPrimary ? 'rgba(15, 23, 42, 0.94)' : 'rgba(10, 15, 26, 0.82)',
+                baseColor,
+                baseColor,
+                'center'
+              );
             }
+            ctx.restore();
           }
         }
 
-        // 1D. Likidite Seviyeleri
+        // 1D. Likidite & Sweep Seviyeleri
         if (st.layers.liquidity) {
-          for (const lq of st.overlays.liquidity.slice(-8)) {
+          const orderedLiq = [...st.overlays.liquidity.slice(-8)].sort((a, b) =>
+            a.role === 'primary' ? 1 : b.role === 'primary' ? -1 : 0
+          );
+          for (const lq of orderedLiq) {
             const xr = clampX(lq.start_time, lq.end_time);
             const y = yOf(lq.price);
             if (!xr || y === null || y < 0 || y > H) continue;
             const [x1, x2] = xr;
-            const color = lq.swept ? 'rgba(250, 204, 21, 0.45)' : 'rgba(250, 204, 21, 0.9)';
+            const isPrimary = lq.role === 'primary';
+            const isContext = lq.role === 'context';
+            const color =
+              lq.color ??
+              (isPrimary
+                ? '#fbbf24'
+                : lq.swept
+                  ? 'rgba(250, 204, 21, 0.45)'
+                  : 'rgba(250, 204, 21, 0.82)');
+
+            ctx.save();
+            if (isContext && !lq.color) ctx.globalAlpha = 0.6;
             ctx.strokeStyle = color;
-            ctx.lineWidth = 1;
-            ctx.setLineDash([2, 3]);
+            ctx.lineWidth = lq.line_width ?? (isPrimary ? 1.5 : 1);
+            ctx.setLineDash(dashFor(lq.line_style, isPrimary ? [5, 3] : [2, 3]));
             ctx.beginPath();
             ctx.moveTo(x1, y);
             ctx.lineTo(x2, y);
             ctx.stroke();
             ctx.setLineDash([]);
-            if (x2 - x1 > 24) {
-              ctx.font = '600 9px "JetBrains Mono", monospace';
-              ctx.fillStyle = color;
-              ctx.fillText(lq.label, x2 - 26, y - 4);
+
+            if (x2 - x1 > 20) {
+              if (isPrimary) {
+                drawPill(ctx, lq.label, x2, y - 9, 'rgba(15, 23, 42, 0.92)', color, color, 'right');
+              } else {
+                ctx.font = '600 9px "JetBrains Mono", monospace';
+                ctx.fillStyle = color;
+                ctx.textAlign = 'right';
+                ctx.fillText(lq.label, x2 - 2, y - 4);
+              }
             }
+            ctx.restore();
           }
         }
       }
@@ -256,7 +385,12 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
         const leftEdge = lastX !== null ? Math.max(12, lastX - 160) : W - 220;
 
         // 2A. Stratejinin beklediği/kullandığı Kurulum Bölgesi (POI)
-        if (st.setup.zoneTop != null && st.setup.zoneBottom != null) {
+        // Strateji kendi primary FVG/OB kutusunu çiziyorsa (suppress_setup_zone_box) ikinci kutuyu bindirme
+        if (
+          !st.overlays?.suppress_setup_zone_box &&
+          st.setup.zoneTop != null &&
+          st.setup.zoneBottom != null
+        ) {
           const yT = yOf(st.setup.zoneTop);
           const yB = yOf(st.setup.zoneBottom);
           if (yT !== null && yB !== null) {

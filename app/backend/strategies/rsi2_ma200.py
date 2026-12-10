@@ -10,12 +10,19 @@ Sıfır look-ahead kuralları (yalnızca kapanmış mumlar):
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 from pydantic import BaseModel, Field
 
 from app.backend.common.types import Direction, OHLCVBar, StrategyDecision
 from app.backend.engine.smc_causal import calculate_atr
-from app.backend.strategies.base import BaseStrategy, StrategyContext
+from app.backend.strategies.base import (
+    BaseStrategy,
+    StrategyContext,
+    empty_overlays,
+    make_layer_meta,
+)
 
 
 class Rsi2Ma200Params(BaseModel):
@@ -184,8 +191,7 @@ class Rsi2Ma200DipStrategy(BaseStrategy):
     params_model = Rsi2Ma200Params
 
     def evaluate(self, ctx: StrategyContext) -> StrategyDecision:
-        p = self.parse_params(ctx.params)
-        assert isinstance(p, Rsi2Ma200Params)
+        p: Rsi2Ma200Params = self.parse_params(ctx.params)  # type: ignore[assignment]
         bars = ctx.bars
         n = len(bars)
         min_needed = p.ma_trend_period + 2
@@ -330,3 +336,66 @@ class Rsi2Ma200DipStrategy(BaseStrategy):
             score_breakdown={"trend_200ma": 35, "rsi_extreme": 50, "deep_bonus": 10 if deep_dip else 0},
             checklist=checklist,
         )
+
+    def build_overlays(self, ctx: StrategyContext, decision: StrategyDecision) -> dict[str, Any]:
+        """Yalnızca 200MA / 5MA çizgileri ve RSI(2) aşırı satım/alım işaretleri — sıfır SMC kutusu."""
+        p: Rsi2Ma200Params = self.parse_params(ctx.params)  # type: ignore[assignment]
+        out = empty_overlays(self.id)
+        bars = ctx.bars
+        n = len(bars)
+
+        if n >= p.ma_exit_period + 2:
+            out["indicator_lines"] = build_ma_overlay_lines(bars, p.ma_trend_period, p.ma_exit_period)
+
+        if n >= p.ma_trend_period + 2:
+            closes = np.array([b.close for b in bars], dtype=np.float64)
+            sma_trend = compute_sma_array(closes, p.ma_trend_period)
+            rsi_arr = compute_wilder_rsi_array(closes, p.rsi_period)
+            start_i = max(p.ma_trend_period, n - 150)
+            markers: list[dict[str, Any]] = []
+            for i in range(start_i, n):
+                ma200 = sma_trend[i]
+                rv = rsi_arr[i]
+                if np.isnan(ma200) or np.isnan(rv):
+                    continue
+                if closes[i] > ma200 and rv <= p.rsi_buy_threshold:
+                    markers.append(
+                        {
+                            "time": int(bars[i].timestamp.timestamp()),
+                            "position": "belowBar",
+                            "shape": "arrowUp",
+                            "color": "#10b981",
+                            "text": f"RSI {rv:.0f}",
+                        }
+                    )
+                elif p.allow_short and closes[i] < ma200 and rv >= p.rsi_sell_threshold:
+                    markers.append(
+                        {
+                            "time": int(bars[i].timestamp.timestamp()),
+                            "position": "aboveBar",
+                            "shape": "arrowDown",
+                            "color": "#ef4444",
+                            "text": f"RSI {rv:.0f}",
+                        }
+                    )
+            out["markers"] = markers[-20:]
+
+        # 200MA–5MA arası kocaman sarı kutu grafiği kapatmasın; çizgiler zaten net görünüyor
+        out["suppress_setup_zone_box"] = True
+        out["layers_meta"] = [
+            make_layer_meta(
+                "indicators",
+                f"{p.ma_trend_period}MA / {p.ma_exit_period}MA",
+                default_visible=True,
+                color="amber",
+                count=len(out["indicator_lines"]),
+            ),
+            make_layer_meta(
+                "markers",
+                f"RSI({p.rsi_period}) Sinyali",
+                default_visible=True,
+                color="emerald",
+                count=len(out["markers"]),
+            ),
+        ]
+        return out

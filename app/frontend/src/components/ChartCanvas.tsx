@@ -29,6 +29,8 @@ export interface LayerVisibility {
   bos: boolean;
   swings: boolean;
   liquidity: boolean;
+  indicators?: boolean;
+  markers?: boolean;
 }
 
 interface Props {
@@ -262,7 +264,7 @@ export const ChartCanvas: React.FC<Props> = ({
       barIntervalSec: barStep,
     });
 
-    // Gösterge çizgileri (örn. 200MA & 5MA)
+    // Gösterge çizgileri (örn. 200MA & 5MA, HTF H/L)
     for (const ln of indicatorSeriesRef.current) {
       try {
         chart.removeSeries(ln);
@@ -271,7 +273,7 @@ export const ChartCanvas: React.FC<Props> = ({
       }
     }
     indicatorSeriesRef.current = [];
-    if (overlays?.indicator_lines?.length) {
+    if (layers.indicators !== false && overlays?.indicator_lines?.length) {
       for (const specLine of overlays.indicator_lines) {
         if (!specLine.points || specLine.points.length === 0) continue;
         const ls = chart.addLineSeries({
@@ -287,8 +289,19 @@ export const ChartCanvas: React.FC<Props> = ({
       }
     }
 
-    // Markerlar yalnızca Swings açıkken (Backtest işlemleri artık Canvas'ta tertemiz R:R + yol olarak çiziliyor!)
+    // Markerlar: Strateji özel marker'ları (SWEEP, RSI2) + isteğe bağlı Swings
     const markers: SeriesMarker<Time>[] = [];
+    if (overlays && layers.markers !== false && overlays.markers?.length) {
+      for (const mk of overlays.markers.slice(-24)) {
+        markers.push({
+          time: mk.time as Time,
+          position: mk.position,
+          shape: mk.shape,
+          color: mk.color,
+          text: mk.text,
+        });
+      }
+    }
     if (overlays && layers.swings) {
       for (const sw of overlays.swings.slice(-24)) {
         markers.push({

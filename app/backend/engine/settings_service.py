@@ -13,6 +13,7 @@ from app.backend.common.types import (
     AutopilotConfig,
     GlobalSettings,
     ShieldConfig,
+    StrategyRiskConfig,
     StrategySettingUpdate,
 )
 from app.backend.engine.news_calendar import EconomicCalendarService
@@ -102,7 +103,22 @@ class StrategySettingsService:
             "autopilot_enabled": bool(entry.get("autopilot_enabled", True)),
             "default_timeframe": entry.get("default_timeframe"),
             "params": dict(params or {}),
+            "risk_config": entry.get("risk_config") if isinstance(entry.get("risk_config"), dict) else None,
         }
+
+    def get_effective_risk_config(
+        self,
+        strategy_id: str,
+        override_risk: StrategyRiskConfig | dict[str, Any] | None = None,
+    ) -> StrategyRiskConfig:
+        """Fabrika varsayılanı < DB kayıtlı varsayılan < anlık backtest override sırasıyla SL/TP politikası."""
+        saved_raw = self.get_strategy_override(strategy_id).get("risk_config")
+        base = StrategyRiskConfig.model_validate(saved_raw) if isinstance(saved_raw, dict) else StrategyRiskConfig()
+        if override_risk is None:
+            return base
+        if isinstance(override_risk, StrategyRiskConfig):
+            return override_risk
+        return StrategyRiskConfig.model_validate(override_risk)
 
     def get_effective_params(
         self,
@@ -170,6 +186,8 @@ class StrategySettingsService:
             legacy = self._raw_legacy_params()
             legacy[strategy_id] = validated
             self.db.set_kv("strategy_params", legacy)
+        if update.risk_config is not None:
+            current["risk_config"] = update.risk_config.model_dump()
 
         all_s[strategy_id] = current
         self.db.set_kv("strategy_settings", all_s)
@@ -192,6 +210,7 @@ class StrategySettingsService:
             "autopilot_enabled": True,
             "default_timeframe": None,
             "params": {},
+            "risk_config": None,
         }
         self.db.set_kv("strategy_settings", all_s)
         legacy = self._raw_legacy_params()
@@ -215,6 +234,13 @@ class StrategySettingsService:
         ov = self.get_strategy_override(strategy_id)
         effective_tf = ov["default_timeframe"] or meta["recommended_timeframe"]
         effective_params = self.get_effective_params(strategy_id)
+        effective_risk = self.get_effective_risk_config(strategy_id)
+        has_custom_risk = bool(ov.get("risk_config")) and (
+            effective_risk.sl_mode != "strategy"
+            or effective_risk.tp_mode != "rr"
+            or effective_risk.sl_value is not None
+            or effective_risk.tp_value is not None
+        )
         return {
             **meta,
             "is_builtin": entry.is_builtin,
@@ -225,7 +251,8 @@ class StrategySettingsService:
             "recommended_timeframe": effective_tf,
             "default_timeframe": effective_tf,
             "current_params": effective_params,
-            "has_custom_defaults": bool(ov["params"]) or bool(ov["default_timeframe"]),
+            "risk_config": effective_risk.model_dump(),
+            "has_custom_defaults": bool(ov["params"]) or bool(ov["default_timeframe"]) or has_custom_risk,
         }
 
     def list_enriched_strategies(self, include_disabled: bool = True) -> list[dict[str, Any]]:

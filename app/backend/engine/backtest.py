@@ -28,7 +28,8 @@ from app.backend.common.instruments import (
 )
 from app.backend.common.market_calendar import calendar_block
 from app.backend.common.market_context import detect_session, estimate_spread_pips
-from app.backend.common.types import BacktestRequest, Direction, OHLCVBar
+from app.backend.common.types import BacktestRequest, Direction, OHLCVBar, StrategyRiskConfig
+from app.backend.engine.chart_overlays import build_strategy_chart_bundle
 from app.backend.engine.news_calendar import EconomicCalendarService
 from app.backend.engine.settings_service import StrategySettingsService
 from app.backend.engine.smc_causal import (
@@ -900,6 +901,58 @@ def _warmup_timedelta(tf: str) -> timedelta:
     }.get(tf.lower(), timedelta(days=20))
 
 
+def _resolve_sl_tp(
+    *,
+    entry_px: float,
+    direction: Direction,
+    raw_sl: float,
+    atr_now: float,
+    pip_size: float,
+    risk_cfg: StrategyRiskConfig,
+    fallback_tp_r: float,
+) -> tuple[float, float] | None:
+    """Stratejiye özel SL/TP politikasını uygular; yön tutarsızsa None döndürür."""
+    sign = 1.0 if direction == Direction.BUY else -1.0
+
+    # 1. Stop Loss
+    if risk_cfg.sl_mode == "strategy":
+        sl = float(raw_sl)
+    elif risk_cfg.sl_mode == "atr":
+        mult = float(risk_cfg.sl_value or 1.5)
+        sl = entry_px - sign * mult * atr_now if atr_now > 0 else float(raw_sl)
+    elif risk_cfg.sl_mode == "pips":
+        pips = float(risk_cfg.sl_value or 20.0)
+        sl = entry_px - sign * pips * pip_size
+    else:  # "pct"
+        pct = float(risk_cfg.sl_value or 0.5)
+        sl = entry_px - sign * (entry_px * (pct / 100.0))
+
+    if direction == Direction.BUY and sl >= entry_px:
+        return None
+    if direction == Direction.SELL and sl <= entry_px:
+        return None
+
+    risk_dist = abs(entry_px - sl)
+    if risk_dist <= 0:
+        return None
+
+    # 2. Take Profit
+    if risk_cfg.tp_mode == "rr":
+        rr = float(risk_cfg.tp_value or fallback_tp_r)
+        tp = entry_px + sign * risk_dist * rr
+    elif risk_cfg.tp_mode == "atr":
+        mult = float(risk_cfg.tp_value or 3.0)
+        tp = entry_px + sign * (mult * atr_now if atr_now > 0 else risk_dist * fallback_tp_r)
+    elif risk_cfg.tp_mode == "pips":
+        pips = float(risk_cfg.tp_value or 40.0)
+        tp = entry_px + sign * pips * pip_size
+    else:  # "pct"
+        pct = float(risk_cfg.tp_value or 1.0)
+        tp = entry_px + sign * (entry_px * (pct / 100.0))
+
+    return sl, tp
+
+
 def _empty_strategy_result(
     strategy: BaseStrategy,
     params: dict[str, Any],
@@ -907,7 +960,10 @@ def _empty_strategy_result(
     timeframe: str,
     warning: str,
     bars_count: int = 0,
+    risk_config: StrategyRiskConfig | None = None,
+    fallback_tp_r: float = 2.0,
 ) -> dict[str, Any]:
+    eff_risk = risk_config or StrategyRiskConfig()
     metrics = _compute_metrics([], initial_balance, initial_balance, 0.0, 0.0)
     return {
         "strategy_id": strategy.id,
@@ -920,6 +976,8 @@ def _empty_strategy_result(
         "end_time": None,
         "warning": warning,
         "params": params,
+        "risk_config": eff_risk.model_dump(),
+        "sl_tp_label": eff_risk.describe(fallback_tp_r),
         "metrics": metrics,
         "shield_stats": {
             "blocked_by_news": 0,
@@ -942,11 +1000,13 @@ def _simulate_single_strategy(
     news_guard: EconomicCalendarService | None = None,
     timeframe: str | None = None,
     eval_start_ts: float | None = None,
+    risk_config: StrategyRiskConfig | None = None,
 ) -> dict[str, Any]:
     spec = infer_instrument_spec(req.symbol)
     n = len(bars)
     eff_tf = (timeframe or req.timeframe).lower()
     is_daily_tf = eff_tf in ("1d", "1w")
+    eff_risk = risk_config or StrategyRiskConfig()
     warmup = min(80, max(45, n // 20))
 
     signal_fn, dynamic_exit_fn = _make_causal_signal_fn(
@@ -997,13 +1057,24 @@ def _simulate_single_strategy(
     for i in range(warmup, n):
         bar = bars[i]
 
-        # 1. Açık pozisyonun bar içi SL/TP kontrolü (önce SL — muhafazakâr kural)
+        # 1. Açık pozisyonun bar içi SL/TP kontrolü (önce SL — muhafazakâr kural) + MFE/MAE takibi
         if open_pos is not None:
             direction: Direction = open_pos["direction"]
             sl = open_pos["stop_loss"]
             tp = open_pos["take_profit"]
             exit_reason: str | None = None
             exit_price: float | None = None
+
+            if direction == Direction.BUY:
+                if bar.high > open_pos["best_price"]:
+                    open_pos["best_price"] = bar.high
+                if bar.low < open_pos["worst_price"]:
+                    open_pos["worst_price"] = bar.low
+            else:
+                if bar.low < open_pos["best_price"]:
+                    open_pos["best_price"] = bar.low
+                if bar.high > open_pos["worst_price"]:
+                    open_pos["worst_price"] = bar.high
 
             exit_slip = _half_spread_price(bar.timestamp)
             if direction == Direction.BUY:
@@ -1059,16 +1130,25 @@ def _simulate_single_strategy(
                     max_dd_pct = dd_pct
 
                 r_mult = round(net_pnl / sl_risk, 2) if sl_risk > 0 else 0.0
+                r_dist = max(1e-9, abs(open_pos["entry_price"] - sl))
+                if direction == Direction.BUY:
+                    mfe_r = round(max(0.0, (open_pos["best_price"] - open_pos["entry_price"]) / r_dist), 2)
+                    mae_r = round(min(0.0, (open_pos["worst_price"] - open_pos["entry_price"]) / r_dist), 2)
+                else:
+                    mfe_r = round(max(0.0, (open_pos["entry_price"] - open_pos["best_price"]) / r_dist), 2)
+                    mae_r = round(min(0.0, (open_pos["entry_price"] - open_pos["worst_price"]) / r_dist), 2)
                 trades.append(
                     {
                         "id": len(trades) + 1,
                         "strategy_id": strategy.id,
                         "strategy_name": strategy.name,
                         "symbol": normalize_symbol(req.symbol),
+                        "timeframe": eff_tf,
                         "direction": direction.value,
                         "entry_time": open_pos["entry_time"],
                         "exit_time": int(bar.timestamp.timestamp()),
                         "year": bar.timestamp.year,
+                        "hold_bars": max(1, i - open_pos["entry_idx"]),
                         "entry_price": round(open_pos["entry_price"], spec.digits),
                         "exit_price": round(exit_price, spec.digits),
                         "stop_loss": round(sl, spec.digits),
@@ -1078,8 +1158,12 @@ def _simulate_single_strategy(
                         "fee": fee,
                         "pnl": net_pnl,
                         "r_multiple": r_mult,
+                        "mfe_r": mfe_r,
+                        "mae_r": mae_r,
                         "exit_reason": exit_reason,
                         "reason": open_pos["reason"],
+                        "tags": [],
+                        "note": "",
                     }
                 )
                 equity_curve.append(
@@ -1123,14 +1207,19 @@ def _simulate_single_strategy(
         next_bar = bars[i + 1]
         entry_slip = _half_spread_price(next_bar.timestamp)
         entry_px = next_bar.open + entry_slip if sig_dir == Direction.BUY else next_bar.open - entry_slip
-        if sig_dir == Direction.BUY and sl >= entry_px:
+        atr_now = float(cache.atr[i]) if i < len(cache.atr) else 0.0
+        resolved = _resolve_sl_tp(
+            entry_px=entry_px,
+            direction=sig_dir,
+            raw_sl=sl,
+            atr_now=atr_now,
+            pip_size=spec.pip_size,
+            risk_cfg=eff_risk,
+            fallback_tp_r=req.tp_r_multiple,
+        )
+        if resolved is None:
             continue
-        if sig_dir == Direction.SELL and sl <= entry_px:
-            continue
-
-        risk_dist = abs(entry_px - sl)
-        sign = 1.0 if sig_dir == Direction.BUY else -1.0
-        tp = entry_px + sign * risk_dist * req.tp_r_multiple
+        sl, tp = resolved
         lot = risk_based_lot(
             symbol=req.symbol,
             direction=sig_dir,
@@ -1149,6 +1238,8 @@ def _simulate_single_strategy(
             "take_profit": tp,
             "lot_size": lot,
             "reason": reason,
+            "best_price": entry_px,
+            "worst_price": entry_px,
         }
         if zone_key:
             used_zones.add(zone_key)
@@ -1172,16 +1263,25 @@ def _simulate_single_strategy(
         net_pnl = round(gross_pnl - fee, 2)
         equity = round(equity + net_pnl, 2)
         r_mult = round(net_pnl / sl_risk, 2) if sl_risk > 0 else 0.0
+        r_dist = max(1e-9, abs(open_pos["entry_price"] - open_pos["stop_loss"]))
+        if open_pos["direction"] == Direction.BUY:
+            mfe_r = round(max(0.0, (open_pos["best_price"] - open_pos["entry_price"]) / r_dist), 2)
+            mae_r = round(min(0.0, (open_pos["worst_price"] - open_pos["entry_price"]) / r_dist), 2)
+        else:
+            mfe_r = round(max(0.0, (open_pos["entry_price"] - open_pos["best_price"]) / r_dist), 2)
+            mae_r = round(min(0.0, (open_pos["entry_price"] - open_pos["worst_price"]) / r_dist), 2)
         trades.append(
             {
                 "id": len(trades) + 1,
                 "strategy_id": strategy.id,
                 "strategy_name": strategy.name,
                 "symbol": normalize_symbol(req.symbol),
+                "timeframe": eff_tf,
                 "direction": open_pos["direction"].value,
                 "entry_time": open_pos["entry_time"],
                 "exit_time": int(last_bar.timestamp.timestamp()),
                 "year": last_bar.timestamp.year,
+                "hold_bars": max(1, (n - 1) - open_pos["entry_idx"]),
                 "entry_price": round(open_pos["entry_price"], spec.digits),
                 "exit_price": round(last_bar.close, spec.digits),
                 "stop_loss": round(open_pos["stop_loss"], spec.digits),
@@ -1191,8 +1291,12 @@ def _simulate_single_strategy(
                 "fee": fee,
                 "pnl": net_pnl,
                 "r_multiple": r_mult,
+                "mfe_r": mfe_r,
+                "mae_r": mae_r,
                 "exit_reason": "EOD_CLOSE",
                 "reason": open_pos["reason"],
+                "tags": [],
+                "note": "",
             }
         )
         equity_curve.append(
@@ -1225,6 +1329,8 @@ def _simulate_single_strategy(
         "end_time": eval_end_dt.isoformat() if eval_end_dt else None,
         "warning": None,
         "params": params,
+        "risk_config": eff_risk.model_dump(),
+        "sl_tp_label": eff_risk.describe(req.tp_r_multiple),
         "metrics": metrics,
         "shield_stats": {
             "blocked_by_news": blocked_by_news,
@@ -1341,6 +1447,123 @@ def _compute_metrics(
     }
 
 
+def _aggregate_multi_symbol_strategy(
+    per_symbol: list[tuple[str, dict[str, Any]]],
+    initial_balance: float,
+) -> dict[str, Any]:
+    """Birden fazla paritenin tek strateji sonuçlarını kronolojik portföy olarak birleştirir."""
+    first_res = per_symbol[0][1]
+    merged_trades: list[dict[str, Any]] = []
+    symbol_breakdown: list[dict[str, Any]] = []
+    blocked_news = 0
+    blocked_cal = 0
+    blocked_sess = 0
+    spread_vals: list[float] = []
+    total_bars = 0
+    total_warmup = 0
+    warnings_list: list[str] = []
+    start_times: list[str] = []
+    end_times: list[str] = []
+    cov_years_list: list[float] = []
+
+    for sym, res in per_symbol:
+        total_bars += int(res.get("bars_count") or 0)
+        total_warmup += int(res.get("warmup_bars") or 0)
+        if res.get("start_time"):
+            start_times.append(str(res["start_time"]))
+        if res.get("end_time"):
+            end_times.append(str(res["end_time"]))
+        if res.get("coverage_years"):
+            cov_years_list.append(float(res["coverage_years"]))
+        if res.get("warning"):
+            warnings_list.append(f"{sym}: {res['warning']}")
+
+        sh = res.get("shield_stats") or {}
+        blocked_news += int(sh.get("blocked_by_news") or 0)
+        blocked_cal += int(sh.get("blocked_by_calendar") or 0)
+        blocked_sess += int(sh.get("blocked_by_session") or 0)
+        if sh.get("avg_spread_pips") is not None:
+            spread_vals.append(float(sh["avg_spread_pips"]))
+
+        for t in res.get("trades") or []:
+            merged_trades.append({**t, "symbol": t.get("symbol") or sym})
+
+        symbol_breakdown.append(
+            {
+                "symbol": sym,
+                "bars_count": int(res.get("bars_count") or 0),
+                "coverage_years": float(res.get("coverage_years") or 0.0),
+                "warning": res.get("warning"),
+                "metrics": res["metrics"],
+                "shield_stats": sh,
+                "yearly_breakdown": res.get("yearly_breakdown") or [],
+                "equity_curve": res.get("equity_curve") or [],
+            }
+        )
+
+    merged_trades.sort(key=lambda t: (int(t.get("exit_time") or 0), int(t.get("entry_time") or 0), str(t.get("symbol") or "")))
+    for idx, t in enumerate(merged_trades, start=1):
+        t["id"] = idx
+
+    # Portföy birleşik equity eğrisi & gerçek max drawdown
+    equity = float(initial_balance)
+    peak_equity = equity
+    max_dd_usd = 0.0
+    max_dd_pct = 0.0
+    equity_curve: list[dict[str, Any]] = []
+    if merged_trades:
+        first_t = int(merged_trades[0]["entry_time"])
+        equity_curve.append({"time": first_t, "equity": round(equity, 2), "drawdown_pct": 0.0})
+    for t in merged_trades:
+        equity = round(equity + float(t["pnl"]), 2)
+        if equity > peak_equity:
+            peak_equity = equity
+        dd_usd = max(0.0, peak_equity - equity)
+        dd_pct = round((dd_usd / peak_equity) * 100.0, 2) if peak_equity > 0 else 0.0
+        if dd_usd > max_dd_usd:
+            max_dd_usd = dd_usd
+        if dd_pct > max_dd_pct:
+            max_dd_pct = dd_pct
+        equity_curve.append(
+            {
+                "time": int(t["exit_time"]),
+                "equity": equity,
+                "drawdown_pct": dd_pct,
+            }
+        )
+
+    metrics = _compute_metrics(merged_trades, initial_balance, equity, max_dd_usd, max_dd_pct)
+    yearly = _compute_yearly_breakdown(merged_trades, initial_balance)
+    avg_spread = round(sum(spread_vals) / len(spread_vals), 2) if spread_vals else 0.0
+
+    return {
+        "strategy_id": first_res["strategy_id"],
+        "strategy_name": first_res["strategy_name"],
+        "timeframe": first_res["timeframe"],
+        "bars_count": total_bars,
+        "warmup_bars": total_warmup,
+        "coverage_years": max(cov_years_list) if cov_years_list else 0.0,
+        "start_time": min(start_times) if start_times else None,
+        "end_time": max(end_times) if end_times else None,
+        "warning": " · ".join(warnings_list) if warnings_list else None,
+        "params": first_res["params"],
+        "risk_config": first_res.get("risk_config"),
+        "sl_tp_label": first_res.get("sl_tp_label"),
+        "overlays": first_res.get("overlays"),
+        "metrics": metrics,
+        "shield_stats": {
+            "blocked_by_news": blocked_news,
+            "blocked_by_calendar": blocked_cal,
+            "blocked_by_session": blocked_sess,
+            "avg_spread_pips": avg_spread,
+        },
+        "yearly_breakdown": yearly,
+        "equity_curve": equity_curve,
+        "trades": merged_trades,
+        "symbol_breakdown": symbol_breakdown,
+    }
+
+
 def _parse_date_opt(val: str | None) -> datetime | None:
     if not val:
         return None
@@ -1414,10 +1637,144 @@ class BacktestEngine:
         bars = closed_only_bars(bars)
         return bars, used_source, archive_meta, eval_start_ts
 
+    async def _run_for_symbol(
+        self,
+        req: BacktestRequest,
+        valid_sids: list[str],
+        tf_groups: dict[str, list[str]],
+        req_start_dt: datetime | None,
+        req_end_dt: datetime | None,
+    ) -> dict[str, Any]:
+        datasets: dict[str, tuple[list[OHLCVBar], str, dict[str, Any] | None, float | None]] = {}
+        for tf in tf_groups:
+            datasets[tf] = await self._load_dataset_for_tf(req, tf, req_start_dt, req_end_dt)
+
+        ready_tfs = [tf for tf, (b, _, _, _) in datasets.items() if len(b) >= 60]
+        if not ready_tfs:
+            max_len = max((len(b) for b, _, _, _ in datasets.values()), default=0)
+            raise ValueError(
+                f"{normalize_symbol(req.symbol)} için yeterli mum yok ({max_len} mum bulundu, en az 60 gerekli)"
+            )
+
+        def _execute_all():
+            results_by_sid: dict[str, dict[str, Any]] = {}
+            timeframe_charts: dict[str, dict[str, Any]] = {}
+            norm_sym = normalize_symbol(req.symbol)
+
+            for tf, grp_sids in tf_groups.items():
+                bars, _, _, eval_start_ts = datasets[tf]
+                if len(bars) < 60:
+                    warn = f"{tf.upper()} zaman diliminde yeterli mum yok ({len(bars)}/60)"
+                    for sid in grp_sids:
+                        strat = self.registry.get(sid)
+                        if strat is None:
+                            continue
+                        params = self.settings.get_effective_params(sid, req.strategy_params.get(sid))
+                        rcfg = self.settings.get_effective_risk_config(sid, req.strategy_risk.get(sid))
+                        results_by_sid[sid] = _empty_strategy_result(
+                            strat,
+                            params,
+                            req.initial_balance,
+                            tf,
+                            warn,
+                            bars_count=len(bars),
+                            risk_config=rcfg,
+                            fallback_tp_r=req.tp_r_multiple,
+                        )
+                    continue
+
+                cache = _CausalPrecomputeCache(bars)
+                chart_slice = bars[-min(len(bars), 1200) :]
+                min_chart_t = int(chart_slice[0].timestamp.timestamp()) if chart_slice else None
+                ov_src_bars = bars[-min(len(bars), 1500) :]
+                ov_smc_cache: dict[tuple[int, bool], dict[str, Any]] = {}
+                first_group_ov: dict[str, Any] | None = None
+
+                for sid in grp_sids:
+                    strat = self.registry.get(sid)
+                    if strat is None:
+                        continue
+                    params = self.settings.get_effective_params(sid, req.strategy_params.get(sid))
+                    rcfg = self.settings.get_effective_risk_config(sid, req.strategy_risk.get(sid))
+                    res_item = _simulate_single_strategy(
+                        bars,
+                        strat,
+                        req,
+                        params,
+                        cache,
+                        news_guard=self.news_guard,
+                        timeframe=tf,
+                        eval_start_ts=eval_start_ts,
+                        risk_config=rcfg,
+                    )
+                    # Canlı Kokpit ile birebir aynı tek kaynaklı overlay hattı
+                    eff_tp_r = float(rcfg.tp_value or req.tp_r_multiple) if rcfg.tp_mode == "rr" else req.tp_r_multiple
+                    _, strat_ov = build_strategy_chart_bundle(
+                        strat,
+                        symbol=norm_sym,
+                        timeframe=tf,
+                        bars=ov_src_bars,
+                        tp_r_multiple=eff_tp_r,
+                        params=params,
+                        smc_cache=ov_smc_cache,
+                        visible_start_time=min_chart_t,
+                    )
+                    res_item["overlays"] = strat_ov
+                    if first_group_ov is None:
+                        first_group_ov = strat_ov
+                    results_by_sid[sid] = res_item
+
+                eval_bars = (
+                    [b for b in bars if b.timestamp.timestamp() >= eval_start_ts]
+                    if eval_start_ts is not None
+                    else bars
+                )
+                first_b = eval_bars[0] if eval_bars else bars[0]
+                last_b = eval_bars[-1] if eval_bars else bars[-1]
+                cov = round(max(0, (last_b.timestamp - first_b.timestamp).days) / 365.25, 2)
+                timeframe_charts[tf] = {
+                    "timeframe": tf,
+                    "bars_count": len(eval_bars),
+                    "total_bars_with_warmup": len(bars),
+                    "warmup_bars": len(bars) - len(eval_bars),
+                    "coverage_years": cov,
+                    "start_time": first_b.timestamp.isoformat(),
+                    "end_time": last_b.timestamp.isoformat(),
+                    "bars": [b.to_chart_dict() for b in chart_slice],
+                    "overlays": first_group_ov or {},
+                }
+
+            ordered_results = [results_by_sid[sid] for sid in valid_sids if sid in results_by_sid]
+            return ordered_results, timeframe_charts
+
+        strategy_results, timeframe_charts = await asyncio.to_thread(_execute_all)
+        primary_tf = next(
+            (r["timeframe"] for r in strategy_results if r["timeframe"] in timeframe_charts),
+            ready_tfs[0],
+        )
+        primary_bars, used_source, archive_meta, _ = datasets[primary_tf]
+        return {
+            "symbol": normalize_symbol(req.symbol),
+            "strategy_results": strategy_results,
+            "timeframe_charts": timeframe_charts,
+            "primary_tf": primary_tf,
+            "primary_bars": primary_bars,
+            "used_source": used_source,
+            "archive_meta": archive_meta,
+        }
+
     async def run(self, req: BacktestRequest) -> dict[str, Any]:
         valid_sids = [sid for sid in req.strategy_ids if self.registry.get(sid) is not None]
         if not valid_sids:
             raise ValueError("Geçerli strateji seçilmedi")
+
+        raw_symbols = req.symbols if (req.symbols and len(req.symbols) > 0) else [req.symbol]
+        eff_symbols = list(dict.fromkeys(normalize_symbol(s) for s in raw_symbols if str(s).strip()))
+        if not eff_symbols:
+            eff_symbols = [normalize_symbol(req.symbol)]
+        if req.source == "csv" and len(eff_symbols) > 1:
+            eff_symbols = [eff_symbols[0]]
+        is_multi = len(eff_symbols) > 1
 
         effective_mode = (
             "strategy_default"
@@ -1460,128 +1817,85 @@ class BacktestEngine:
             anchor_end = req_end_dt or datetime.now(timezone.utc)
             req_start_dt = anchor_end - timedelta(days=req.years * 365.25)
 
-        # Her benzersiz TF verisini tek kez yükle
-        datasets: dict[str, tuple[list[OHLCVBar], str, dict[str, Any] | None, float | None]] = {}
-        for tf in tf_groups:
-            datasets[tf] = await self._load_dataset_for_tf(req, tf, req_start_dt, req_end_dt)
+        if not is_multi:
+            single_req = req.model_copy(update={"symbol": eff_symbols[0], "symbols": None})
+            sym_run = await self._run_for_symbol(single_req, valid_sids, tf_groups, req_start_dt, req_end_dt)
+            strategy_results = sym_run["strategy_results"]
+            timeframe_charts = sym_run["timeframe_charts"]
+            primary_tf = sym_run["primary_tf"]
+            primary_bars = sym_run["primary_bars"]
+            used_source = sym_run["used_source"]
+            archive_meta = sym_run["archive_meta"]
+            primary_symbol = eff_symbols[0]
+            display_symbol = primary_symbol
+        else:
+            per_symbol_runs: list[dict[str, Any]] = []
+            per_sid_bucket: dict[str, list[tuple[str, dict[str, Any]]]] = {sid: [] for sid in valid_sids}
+            symbol_errors: list[str] = []
 
-        # En az bir TF grubunda >= 60 mum olmalı
-        ready_tfs = [tf for tf, (b, _, _, _) in datasets.items() if len(b) >= 60]
-        if not ready_tfs:
-            max_len = max((len(b) for b, _, _, _ in datasets.values()), default=0)
-            raise ValueError(
-                f"Backtest için yeterli mum yok ({max_len} mum bulundu, en az 60 gerekli)"
-            )
-
-        # CPU-yoğun ön-hesaplama ve simülasyonu event loop'u bloklamadan thread'de koştur
-        def _execute_all():
-            results_by_sid: dict[str, dict[str, Any]] = {}
-            timeframe_charts: dict[str, dict[str, Any]] = {}
-
-            for tf, grp_sids in tf_groups.items():
-                bars, _, _, eval_start_ts = datasets[tf]
-                if len(bars) < 60:
-                    warn = f"{tf.upper()} zaman diliminde yeterli mum yok ({len(bars)}/60)"
-                    for sid in grp_sids:
+            for sym in eff_symbols:
+                sub_req = req.model_copy(update={"symbol": sym, "symbols": None})
+                try:
+                    sym_run = await self._run_for_symbol(sub_req, valid_sids, tf_groups, req_start_dt, req_end_dt)
+                    per_symbol_runs.append(sym_run)
+                    for r in sym_run["strategy_results"]:
+                        per_sid_bucket[r["strategy_id"]].append((sym, r))
+                except ValueError as exc:
+                    symbol_errors.append(str(exc))
+                    for sid in valid_sids:
                         strat = self.registry.get(sid)
                         if strat is None:
                             continue
                         params = self.settings.get_effective_params(sid, req.strategy_params.get(sid))
-                        results_by_sid[sid] = _empty_strategy_result(
-                            strat, params, req.initial_balance, tf, warn, bars_count=len(bars)
+                        per_sid_bucket[sid].append(
+                            (sym, _empty_strategy_result(strat, params, req.initial_balance, strat_tf_map[sid], str(exc)))
                         )
-                    continue
 
-                cache = _CausalPrecomputeCache(bars)
-                for sid in grp_sids:
-                    strat = self.registry.get(sid)
-                    if strat is None:
-                        continue
-                    params = self.settings.get_effective_params(sid, req.strategy_params.get(sid))
-                    results_by_sid[sid] = _simulate_single_strategy(
-                        bars,
-                        strat,
-                        req,
-                        params,
-                        cache,
-                        news_guard=self.news_guard,
-                        timeframe=tf,
-                        eval_start_ts=eval_start_ts,
-                    )
+            if not per_symbol_runs:
+                raise ValueError(" · ".join(symbol_errors) or "Seçili paritelerde yeterli mum verisi yok")
 
-                tail_bars = bars[-min(len(bars), 500) :]
-                tail_bundle = compute_smc_overlays(tail_bars, swing_length=5)
-                overlays = dict(tail_bundle["overlays"])
-                indicator_lines: list[dict[str, Any]] = []
-                if "rsi2_ma200_dip" in grp_sids:
-                    rsi_eff = self.settings.get_effective_params(
-                        "rsi2_ma200_dip", req.strategy_params.get("rsi2_ma200_dip")
-                    )
-                    rsi_p = Rsi2Ma200Params.model_validate(rsi_eff)
-                    ma_src = bars[-min(len(bars), 1200 + rsi_p.ma_trend_period) :]
-                    all_lines = build_ma_overlay_lines(ma_src, rsi_p.ma_trend_period, rsi_p.ma_exit_period)
-                    min_chart_t = int(bars[-min(len(bars), 1200)].timestamp.timestamp())
-                    indicator_lines.extend(
-                        {**ln, "points": [pt for pt in ln["points"] if pt["time"] >= min_chart_t]}
-                        for ln in all_lines
-                    )
-                if "smc_full_suite" in grp_sids:
-                    smc_eff = self.settings.get_effective_params(
-                        "smc_full_suite", req.strategy_params.get("smc_full_suite")
-                    )
-                    smc_p = SmcFullSuiteParams.model_validate(smc_eff)
-                    indicator_lines.extend(
-                        build_smc_confluence_overlay_lines(
-                            tail_bars,
-                            htf_timeframe=smc_p.htf_timeframe,
-                            swing_length=smc_p.swing_length,
-                        )
-                    )
-                if indicator_lines:
-                    overlays["indicator_lines"] = indicator_lines
+            strategy_results = [
+                _aggregate_multi_symbol_strategy(per_sid_bucket[sid], req.initial_balance)
+                for sid in valid_sids
+                if per_sid_bucket.get(sid)
+            ]
+            lead_run = per_symbol_runs[0]
+            timeframe_charts = lead_run["timeframe_charts"]
+            primary_tf = lead_run["primary_tf"]
+            primary_bars = lead_run["primary_bars"]
+            used_source = lead_run["used_source"]
+            archive_meta = lead_run["archive_meta"]
+            primary_symbol = lead_run["symbol"]
+            display_symbol = (
+                ", ".join(eff_symbols)
+                if len(eff_symbols) <= 3
+                else f"{eff_symbols[0]} +{len(eff_symbols) - 1} Parite"
+            )
 
-                eval_bars = (
-                    [b for b in bars if b.timestamp.timestamp() >= eval_start_ts]
-                    if eval_start_ts is not None
-                    else bars
-                )
-                first_b = eval_bars[0] if eval_bars else bars[0]
-                last_b = eval_bars[-1] if eval_bars else bars[-1]
-                cov = round(max(0, (last_b.timestamp - first_b.timestamp).days) / 365.25, 2)
-                timeframe_charts[tf] = {
-                    "timeframe": tf,
-                    "bars_count": len(eval_bars),
-                    "total_bars_with_warmup": len(bars),
-                    "warmup_bars": len(bars) - len(eval_bars),
-                    "coverage_years": cov,
-                    "start_time": first_b.timestamp.isoformat(),
-                    "end_time": last_b.timestamp.isoformat(),
-                    "bars": [b.to_chart_dict() for b in bars[-min(len(bars), 1200) :]],
-                    "overlays": overlays,
-                }
-
-            ordered_results = [results_by_sid[sid] for sid in valid_sids if sid in results_by_sid]
-            return ordered_results, timeframe_charts
-
-        strategy_results, timeframe_charts = await asyncio.to_thread(_execute_all)
         if not strategy_results:
             raise ValueError("Geçerli strateji seçilmedi")
 
-        primary_tf = next(
-            (r["timeframe"] for r in strategy_results if r["timeframe"] in timeframe_charts),
-            ready_tfs[0],
-        )
         primary_chart = timeframe_charts[primary_tf]
-        primary_bars, used_source, archive_meta, _ = datasets[primary_tf]
         unique_tfs = list(tf_groups.keys())
         display_tf = primary_tf if len(unique_tfs) == 1 else "auto"
 
         run_id = f"BT-{uuid.uuid4().hex[:10].upper()}"
+        for r in strategy_results:
+            sid = r["strategy_id"]
+            r_tf = r["timeframe"]
+            for tr in r.get("trades") or []:
+                tr["trade_uid"] = f"{run_id}:{sid}:{tr['id']}"
+                if not tr.get("timeframe"):
+                    tr["timeframe"] = r_tf
+                tr.setdefault("tags", [])
+                tr.setdefault("note", "")
+
         summary_list = [
             {
                 "strategy_id": r["strategy_id"],
                 "strategy_name": r["strategy_name"],
                 "timeframe": r["timeframe"],
+                "sl_tp_label": r.get("sl_tp_label"),
                 "bars_count": r["bars_count"],
                 "warning": r.get("warning"),
                 **r["metrics"],
@@ -1595,9 +1909,13 @@ class BacktestEngine:
             else 0.0
         )
 
+        primary_overlays = strategy_results[0].get("overlays") or primary_chart["overlays"]
         result = {
             "run_id": run_id,
-            "symbol": normalize_symbol(req.symbol),
+            "symbol": display_symbol,
+            "primary_symbol": primary_symbol,
+            "symbols": eff_symbols,
+            "is_multi_symbol": is_multi,
             "timeframe": display_tf,
             "primary_timeframe": primary_tf,
             "timeframe_mode": effective_mode,
@@ -1609,10 +1927,11 @@ class BacktestEngine:
             "start_time": primary_chart["start_time"],
             "end_time": primary_chart["end_time"],
             "bars": primary_chart["bars"],
-            "overlays": primary_chart["overlays"],
+            "overlays": primary_overlays,
             "timeframe_charts": timeframe_charts,
             "comparison": summary_list,
             "results": strategy_results,
+            "run_tags": [],
             "archive_meta": archive_meta,
             "data_health": {
                 "volume_coverage_pct": nonzero_vol_pct,
@@ -1634,7 +1953,7 @@ class BacktestEngine:
 
         self.db.save_backtest_run(
             run_id=run_id,
-            symbol=req.symbol,
+            symbol=display_symbol,
             timeframe=display_tf,
             source=used_source,
             strategies=[r["strategy_id"] for r in strategy_results],
@@ -1643,7 +1962,200 @@ class BacktestEngine:
                 "comparison": summary_list,
                 "coverage_years": result["coverage_years"],
                 "timeframes_used": unique_tfs,
+                "symbols": eff_symbols,
             },
             result_payload=result,
         )
         return result
+
+    async def build_trade_dossier(
+        self,
+        trade_uid: str,
+        bars_before: int = 25,
+        bars_after: int = 10,
+    ) -> dict[str, Any]:
+        """Unik trade_uid için yapay zekaya doğrudan verilebilecek tam analiz paketi + Türkçe prompt üretir."""
+        found = self.db.find_backtest_trade_by_uid(trade_uid)
+        if found is None:
+            raise KeyError(f"İşlem bulunamadı: {trade_uid}")
+        run_data, strat_res, trade = found
+        run_id = str(run_data["run_id"])
+        sid = str(strat_res["strategy_id"])
+        sym = normalize_symbol(str(trade.get("symbol") or run_data.get("primary_symbol") or run_data["symbol"]))
+        tf = str(trade.get("timeframe") or strat_res.get("timeframe") or run_data.get("primary_timeframe") or "1h").lower()
+        entry_t = int(trade["entry_time"])
+        exit_t = int(trade["exit_time"])
+        align = str((run_data.get("data_health") or {}).get("candle_align") or "ny_close")
+        tf_sec = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400}.get(tf, 3600)
+
+        # Giriş öncesi 220 mumluk ısınma + [entry - bars_before .. exit + bars_after] penceresi
+        pad_start = datetime.fromtimestamp(entry_t - tf_sec * (bars_before + 220), tz=timezone.utc)
+        win_start_t = entry_t - tf_sec * bars_before
+        win_end_dt = datetime.fromtimestamp(exit_t + tf_sec * bars_after, tz=timezone.utc)
+
+        bars_padded: list[OHLCVBar] = []
+        try:
+            bars_padded, _ = await self.router.archive.load_bars(
+                symbol=sym,
+                timeframe=tf,
+                start_date=pad_start,
+                end_date=win_end_dt,
+                auto_sync=False,
+                stitch_live=True,
+                session_align="utc" if align == "utc" else "ny_close",
+            )
+        except Exception:
+            bars_padded = []
+
+        if not bars_padded:
+            # CSV veya arşiv dışı koşularda kayıtlı grafik mumlarından faydalan
+            tf_chart = (run_data.get("timeframe_charts") or {}).get(tf) or {}
+            raw_bars = tf_chart.get("bars") or run_data.get("bars") or []
+            bars_padded = [
+                OHLCVBar(
+                    symbol=sym,
+                    timeframe=tf,
+                    timestamp=datetime.fromtimestamp(int(b["time"]), tz=timezone.utc),
+                    open=float(b["open"]),
+                    high=float(b["high"]),
+                    low=float(b["low"]),
+                    close=float(b["close"]),
+                    volume=float(b.get("volume", 0.0)),
+                )
+                for b in raw_bars
+            ]
+
+        strat = self.registry.get(sid)
+        params = dict(strat_res.get("params") or {})
+        req_payload = self.db.get_backtest_request(run_id) or {}
+        tp_r_mult = float(req_payload.get("tp_r_multiple", 2.0) or 2.0)
+
+        # Giriş anındaki causal kurulum anatomisi (Canlı Kokpit ile birebir aynı kaynak!)
+        entry_decision = None
+        entry_overlays: dict[str, Any] = {}
+        if strat is not None and bars_padded:
+            # Giriş sonraki mumun açılışında olduğu için karar bir önceki kapanmış mumda verilir
+            entry_decision, entry_overlays = await asyncio.to_thread(
+                build_strategy_chart_bundle,
+                strat,
+                symbol=sym,
+                timeframe=tf,
+                bars=bars_padded,
+                live_price=float(trade["entry_price"]),
+                tp_r_multiple=tp_r_mult,
+                params=params,
+                cutoff_time=entry_t - 1,
+                visible_start_time=win_start_t,
+            )
+
+        context_bars = [
+            b
+            for b in bars_padded
+            if win_start_t <= int(b.timestamp.timestamp()) <= int(win_end_dt.timestamp())
+        ]
+        # Prompt'un çok uzamaması için en fazla 65 mum özetle
+        if len(context_bars) > 65:
+            step = max(1, len(context_bars) // 65)
+            sampled_bars = context_bars[::step]
+            if context_bars[-1] not in sampled_bars:
+                sampled_bars.append(context_bars[-1])
+            context_bars = sampled_bars
+
+        spec = infer_instrument_spec(sym)
+        entry_iso = datetime.fromtimestamp(entry_t, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        exit_iso = datetime.fromtimestamp(exit_t, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        dur_hours = round(max(0, exit_t - entry_t) / 3600.0, 2)
+        risk_pts = abs(float(trade["entry_price"]) - float(trade["stop_loss"]))
+        reward_pts = abs(float(trade["take_profit"]) - float(trade["entry_price"]))
+        planned_rr = round(reward_pts / risk_pts, 2) if risk_pts > 0 else 0.0
+
+        anatomy_summary = {
+            "decision_stage": entry_decision.stage_code if entry_decision else None,
+            "decision_score": entry_decision.score if entry_decision else None,
+            "decision_reason": entry_decision.reason if entry_decision else trade.get("reason"),
+            "checklist": entry_decision.checklist if entry_decision else [],
+            "primary_fvgs": [f for f in (entry_overlays.get("fvgs") or []) if f.get("role") == "primary"],
+            "primary_obs": [o for o in (entry_overlays.get("obs") or []) if o.get("role") == "primary"],
+            "primary_bos_choch": [b for b in (entry_overlays.get("bos_choch") or []) if b.get("role") == "primary"],
+            "primary_liquidity": [l for l in (entry_overlays.get("liquidity") or []) if l.get("role") == "primary"],
+        }
+
+        dossier = {
+            "trade_uid": trade["trade_uid"],
+            "run_id": run_id,
+            "symbol": sym,
+            "timeframe": tf,
+            "strategy_id": sid,
+            "strategy_name": strat_res["strategy_name"],
+            "sl_tp_policy": strat_res.get("sl_tp_label") or f"Yapısal / {tp_r_mult:g}R",
+            "strategy_params": params,
+            "trade": {
+                **trade,
+                "entry_time_utc": entry_iso,
+                "exit_time_utc": exit_iso,
+                "duration_hours": dur_hours,
+                "planned_rr": planned_rr,
+                "risk_pips": round(risk_pts / spec.pip_size, 1) if spec.pip_size > 0 else 0.0,
+            },
+            "anatomy": anatomy_summary,
+            "tags": list(trade.get("tags") or []),
+            "note": str(trade.get("note") or ""),
+            "ohlcv_window": [
+                {
+                    "time_utc": b.timestamp.strftime("%Y-%m-%d %H:%M"),
+                    "o": round(b.open, spec.digits),
+                    "h": round(b.high, spec.digits),
+                    "l": round(b.low, spec.digits),
+                    "c": round(b.close, spec.digits),
+                    "v": round(b.volume, 1),
+                }
+                for b in context_bars
+            ],
+        }
+
+        # Hazır Türkçe AI Analiz Promptu
+        checklist_md = "\n".join(
+            f"- [{'✓' if c.get('ok') else '✗'}] {c.get('step')}: {c.get('detail')}"
+            for c in (anatomy_summary["checklist"] or [])
+        ) or "- (Kontrol listesi kaydı yok)"
+        bars_md = "\n".join(
+            f"| {r['time_utc']} | {r['o']} | {r['h']} | {r['l']} | {r['c']} | {r['v']} |"
+            for r in dossier["ohlcv_window"]
+        )
+        tags_txt = ", ".join(dossier["tags"]) if dossier["tags"] else "Yok"
+        note_txt = dossier["note"] if dossier["note"] else "Yok"
+        ai_prompt = (
+            f"# Backtest İşlem Analizi — `{trade['trade_uid']}`\n\n"
+            f"Aşağıdaki işlemi bir kantitatif strateji uzmanı gibi derinlemesine analiz et.\n\n"
+            f"## 1. İşlem Özeti\n"
+            f"- **Unik Kimlik:** `{trade['trade_uid']}`\n"
+            f"- **Enstrüman / Zaman Dilimi:** `{sym}` · `{tf.upper()}`\n"
+            f"- **Strateji:** {strat_res['strategy_name']} (`{sid}`)\n"
+            f"- **SL / TP Politikası:** {dossier['sl_tp_policy']}\n"
+            f"- **Yön & Sonuç:** `{trade['direction']}` → `{trade['exit_reason']}` | Net PnL: `${trade['pnl']}` ({trade['r_multiple']}R) | Brüt: `${trade.get('gross_pnl', trade['pnl'])}` · Komisyon: `${trade.get('fee', 0)}`\n"
+            f"- **Fiyatlar:** Giriş `{trade['entry_price']}` → Çıkış `{trade['exit_price']}` | SL `{trade['stop_loss']}` | TP `{trade['take_profit']}` (Planlanan `{planned_rr}R`, Risk `{dossier['trade']['risk_pips']} pip`)\n"
+            f"- **Zaman:** {entry_iso} → {exit_iso} ({dur_hours} saat · {trade.get('hold_bars', '-')} mum)\n"
+            f"- **MFE / MAE:** En iyi `+{trade.get('mfe_r', '-')}R` / En kötü `{trade.get('mae_r', '-')}R`\n"
+            f"- **Giriş Gerekçesi:** {trade.get('reason')}\n"
+            f"- **Kullanıcı Etiketleri:** {tags_txt} | **Not:** {note_txt}\n\n"
+            f"## 2. Strateji Parametreleri\n"
+            f"```json\n{__import__('json').dumps(params, ensure_ascii=False, indent=2)}\n```\n\n"
+            f"## 3. Giriş Anı Kurulum Kontrol Listesi\n"
+            f"{checklist_md}\n\n"
+            f"## 4. Çevre OHLCV Mumları ({len(dossier['ohlcv_window'])} mum · {tf.upper()})\n"
+            f"| Zaman (UTC) | Open | High | Low | Close | Vol |\n"
+            f"|---|---:|---:|---:|---:|---:|\n"
+            f"{bars_md}\n\n"
+            f"## 5. Senden Beklenen Analiz\n"
+            f"1. Giriş zamanlaması ve yapısal bağlam doğru muydu?\n"
+            f"2. SL/TP yerleşimi MFE (`+{trade.get('mfe_r', '-')}R`) ve MAE (`{trade.get('mae_r', '-')}R`) ışığında optimal miydi?\n"
+            f"3. Bu işlem kazanan/kaybeden olarak strateji kurallarında hangi somut iyileştirmeye işaret ediyor?\n"
+        )
+
+        return {
+            "dossier": dossier,
+            "ai_prompt": ai_prompt,
+            "run_id": run_id,
+            "strategy_id": sid,
+            "trade_id": int(trade["id"]),
+        }

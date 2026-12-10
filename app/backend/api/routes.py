@@ -29,15 +29,14 @@ from app.backend.common.types import (
     ShieldConfig,
     StrategySettingUpdate,
 )
+from app.backend.engine.chart_overlays import build_strategy_chart_bundle
 from app.backend.engine.smc_causal import (
-    build_smc_confluence_overlay_lines,
     closed_only_bars,
     compute_smc_overlays,
 )
 from app.backend.providers.csv_provider import UPLOADS_DIR
-from app.backend.strategies.base import StrategyContext
-from app.backend.strategies.rsi2_ma200 import Rsi2Ma200Params, build_ma_overlay_lines
-from app.backend.strategies.smc_full_suite import SmcFullSuiteParams
+from app.backend.strategies.base import StrategyContext, empty_overlays
+from app.backend.strategies.rsi2_ma200 import build_ma_overlay_lines
 
 router = APIRouter(prefix="/api/v1")
 
@@ -190,29 +189,16 @@ async def market_live_view(
     closed = closed_only_bars(bars)
     live_price = tick.mid if tick else (bars[-1].close if bars else 0.0)
 
-    # SMC overlay'leri + seçili stratejinin anlık değerlendirmesi
-    bundle = await asyncio.to_thread(compute_smc_overlays, closed, swing_length)
-    overlays = dict(bundle["overlays"])
-
+    # Seçili stratejinin kendi gösterge yönergesi (build_overlays) + anlık değerlendirmesi
     active_ids = ctx.settings.get_active_strategy_ids() or ctx.registry.ids()
     strat_id = strategy_id if (strategy_id and ctx.registry.get(strategy_id)) else (active_ids[0] if active_ids else None)
     decision_payload = None
     all_decisions: list[dict[str, Any]] = []
+    overlays: dict[str, Any] = empty_overlays(strat_id)
 
     saved_params = ctx.settings.get_all_effective_params()
-    if strat_id == "rsi2_ma200_dip":
-        rsi_p = Rsi2Ma200Params.model_validate(saved_params.get("rsi2_ma200_dip") or {})
-        overlays["indicator_lines"] = build_ma_overlay_lines(closed, rsi_p.ma_trend_period, rsi_p.ma_exit_period)
-    elif strat_id == "smc_full_suite":
-        smc_p = SmcFullSuiteParams.model_validate(saved_params.get("smc_full_suite") or {})
-        overlays["indicator_lines"] = await asyncio.to_thread(
-            build_smc_confluence_overlay_lines,
-            closed,
-            smc_p.htf_timeframe,
-            smc_p.swing_length,
-        )
     ap_cfg = ctx.autopilot.get_autopilot_config()
-    shared_cache = {(swing_length, False): bundle}
+    shared_cache: dict[tuple[int, bool], dict[str, Any]] = {}
 
     eval_ids = list(active_ids)
     if strat_id and strat_id not in eval_ids:
@@ -222,16 +208,32 @@ async def market_live_view(
         strat = ctx.registry.get(sid)
         if strat is None:
             continue
-        s_ctx = StrategyContext(
-            symbol=norm,
-            timeframe=timeframe,
-            bars=closed,
-            live_price=live_price,
-            tp_r_multiple=ap_cfg.tp_r_multiple,
-            params=saved_params.get(strat.id, {}),
-            smc_cache=shared_cache,
-        )
-        dec = await asyncio.to_thread(strat.evaluate, s_ctx)
+        s_params = saved_params.get(strat.id, {})
+        if strat.id == strat_id:
+            dec, overlays = await asyncio.to_thread(
+                build_strategy_chart_bundle,
+                strat,
+                symbol=norm,
+                timeframe=timeframe,
+                bars=closed,
+                live_price=live_price,
+                tp_r_multiple=ap_cfg.tp_r_multiple,
+                params=s_params,
+                smc_cache=shared_cache,
+            )
+            if dec is None:
+                continue
+        else:
+            s_ctx = StrategyContext(
+                symbol=norm,
+                timeframe=timeframe,
+                bars=closed,
+                live_price=live_price,
+                tp_r_multiple=ap_cfg.tp_r_multiple,
+                params=s_params,
+                smc_cache=shared_cache,
+            )
+            dec = await asyncio.to_thread(strat.evaluate, s_ctx)
         dumped = dec.model_dump(mode="json")
         # Büyük overlay'i her strateji kopyasında tekrarlama
         dumped.pop("overlays", None)
@@ -752,6 +754,77 @@ async def get_backtest_run(run_id: str, request: Request) -> dict[str, Any]:
     return data
 
 
+class BacktestTagBody(BaseModel):
+    name: str
+    color: str = "blue"
+
+
+@router.get("/backtest/runs/{run_id}/tags")
+async def list_backtest_run_tags(run_id: str, request: Request) -> dict[str, Any]:
+    ctx = _ctx(request)
+    return {"run_id": run_id, "tags": ctx.db.list_backtest_tags(run_id)}
+
+
+@router.post("/backtest/runs/{run_id}/tags")
+async def create_backtest_run_tag(run_id: str, body: BacktestTagBody, request: Request) -> dict[str, Any]:
+    ctx = _ctx(request)
+    try:
+        tags = ctx.db.upsert_backtest_tag(run_id, body.name, body.color)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"run_id": run_id, "tags": tags}
+
+
+@router.delete("/backtest/runs/{run_id}/tags/{tag_name}")
+async def delete_backtest_run_tag(run_id: str, tag_name: str, request: Request) -> dict[str, Any]:
+    ctx = _ctx(request)
+    tags = ctx.db.delete_backtest_tag(run_id, tag_name)
+    return {"run_id": run_id, "tags": tags}
+
+
+class TradeAnnotationBody(BaseModel):
+    run_id: str
+    strategy_id: str
+    trade_id: int
+    tags: list[str] = []
+    note: str = ""
+
+
+@router.put("/backtest/trades/{trade_uid}/annotation")
+async def update_trade_annotation(
+    trade_uid: str,
+    body: TradeAnnotationBody,
+    request: Request,
+) -> dict[str, Any]:
+    ctx = _ctx(request)
+    return ctx.db.upsert_trade_annotation(
+        trade_uid=trade_uid,
+        run_id=body.run_id,
+        strategy_id=body.strategy_id,
+        trade_id=body.trade_id,
+        tags=body.tags,
+        note=body.note,
+    )
+
+
+@router.get("/backtest/trades/{trade_uid}/dossier")
+async def get_backtest_trade_dossier(
+    trade_uid: str,
+    request: Request,
+    bars_before: int = Query(default=25, ge=5, le=120),
+    bars_after: int = Query(default=10, ge=2, le=60),
+) -> dict[str, Any]:
+    ctx = _ctx(request)
+    try:
+        return await ctx.backtest.build_trade_dossier(
+            trade_uid=trade_uid,
+            bars_before=bars_before,
+            bars_after=bars_after,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 # ---------- 4 Yıllık Tarihsel Arşiv ----------
 
 
@@ -851,18 +924,23 @@ async def backtest_bars_window(
     center_time: int = Query(...),
     span_bars: int = Query(default=160, ge=40, le=500),
     candle_align: str = Query(default="ny_close"),
+    strategy_id: str | None = Query(default=None),
+    run_id: str | None = Query(default=None),
+    entry_time: int | None = Query(default=None),
 ) -> dict[str, Any]:
     ctx = _ctx(request)
+    norm = normalize_symbol(symbol)
+    tf = timeframe.lower()
     tf_sec = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400}.get(
-        timeframe.lower(), 3600
+        tf, 3600
     )
     half = timedelta(seconds=tf_sec * span_bars)
-    ma_pad = timedelta(seconds=tf_sec * 210)
+    ma_pad = timedelta(seconds=tf_sec * 220)
     center_dt = datetime.fromtimestamp(center_time, tz=timezone.utc)
     align_mode = "utc" if candle_align == "utc" else "ny_close"
     bars_padded, _ = await ctx.router.archive.load_bars(
-        symbol=symbol,
-        timeframe=timeframe,
+        symbol=norm,
+        timeframe=tf,
         start_date=center_dt - half - ma_pad,
         end_date=center_dt + half,
         auto_sync=False,
@@ -871,18 +949,40 @@ async def backtest_bars_window(
     )
     win_start = center_dt - half
     bars = [b for b in bars_padded if b.timestamp >= win_start]
-    bundle = await asyncio.to_thread(compute_smc_overlays, bars, 5)
-    overlays = dict(bundle["overlays"])
-    if bars:
-        min_t = int(bars[0].timestamp.timestamp())
-        all_ma = build_ma_overlay_lines(bars_padded, 200, 5)
-        overlays["indicator_lines"] = [
-            {**ln, "points": [pt for pt in ln["points"] if pt["time"] >= min_t]}
-            for ln in all_ma
-        ]
+    min_t = int(bars[0].timestamp.timestamp()) if bars else None
+
+    # Canlı Kokpit ile birebir aynı tek kaynaklı overlay hattı (build_strategy_chart_bundle)
+    strat = ctx.registry.get(strategy_id) if strategy_id else None
+    if strat is not None and bars_padded:
+        strat_params: dict[str, Any] | None = None
+        tp_r_mult = ctx.autopilot.get_autopilot_config().tp_r_multiple
+        if run_id:
+            run_req = ctx.db.get_backtest_request(run_id)
+            if isinstance(run_req, dict):
+                tp_r_mult = float(run_req.get("tp_r_multiple", tp_r_mult) or tp_r_mult)
+                req_params = run_req.get("strategy_params") or {}
+                if isinstance(req_params, dict) and strat.id in req_params:
+                    strat_params = req_params[strat.id]
+        eff_params = ctx.settings.get_effective_params(strat.id, strat_params)
+        _, overlays = await asyncio.to_thread(
+            build_strategy_chart_bundle,
+            strat,
+            symbol=norm,
+            timeframe=tf,
+            bars=bars_padded,
+            tp_r_multiple=tp_r_mult,
+            params=eff_params,
+            cutoff_time=(entry_time - 1) if entry_time else None,
+            visible_start_time=min_t,
+        )
+    else:
+        bundle = await asyncio.to_thread(compute_smc_overlays, bars, 5)
+        overlays = dict(bundle["overlays"])
+
     return {
-        "symbol": normalize_symbol(symbol),
-        "timeframe": timeframe,
+        "symbol": norm,
+        "timeframe": tf,
+        "strategy_id": strat.id if strat else None,
         "bars": [b.to_chart_dict() for b in bars],
         "overlays": overlays,
     }

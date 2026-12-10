@@ -11,13 +11,18 @@ Tamamen nedensel (sıfır look-ahead) kronolojik algoritma:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from app.backend.common.types import Direction, OHLCVBar, StrategyDecision
-from app.backend.engine.smc_causal import calculate_atr, compute_smc_overlays
-from app.backend.strategies.base import BaseStrategy, StrategyContext
+from app.backend.engine.smc_causal import calculate_atr
+from app.backend.strategies.base import (
+    BaseStrategy,
+    StrategyContext,
+    empty_overlays,
+    make_layer_meta,
+)
 
 
 class SweepChochParams(BaseModel):
@@ -123,8 +128,7 @@ class SweepChochReversalStrategy(BaseStrategy):
     params_model = SweepChochParams
 
     def evaluate(self, ctx: StrategyContext) -> StrategyDecision:
-        p = self.parse_params(ctx.params)
-        assert isinstance(p, SweepChochParams)
+        p: SweepChochParams = self.parse_params(ctx.params)  # type: ignore[assignment]
         bars = ctx.bars
         n = len(bars)
 
@@ -144,14 +148,6 @@ class SweepChochReversalStrategy(BaseStrategy):
         last_bar = bars[-1]
         live = ctx.live_price if ctx.live_price > 0 else last_bar.close
 
-        # Kokpit overlay desteği (cache paylaşımlı)
-        cache_key = (5, False)
-        bundle = ctx.smc_cache.get(cache_key)
-        if bundle is None:
-            bundle = compute_smc_overlays(bars, swing_length=5)
-            ctx.smc_cache[cache_key] = bundle
-        overlays = bundle.get("overlays") or {}
-
         swings = _detect_swings(bars, p.swing_k)
         sweeps = _detect_sweeps(bars, swings, p.sweep_lookback_bars)
 
@@ -168,6 +164,7 @@ class SweepChochReversalStrategy(BaseStrategy):
 
             choch_idx: int | None = None
             choch_level: float | None = None
+            choch_ref_idx: int | None = None
             end_search = min(n - 1, swp.idx + p.choch_window_bars)
             for b_idx in range(swp.idx + 1, end_search + 1):
                 for s in reversed(cand_swings):
@@ -185,11 +182,12 @@ class SweepChochReversalStrategy(BaseStrategy):
                     ):
                         choch_idx = b_idx
                         choch_level = s.price
+                        choch_ref_idx = s.idx
                         break
                 if choch_idx is not None:
                     break
 
-            if choch_idx is None or choch_level is None:
+            if choch_idx is None or choch_level is None or choch_ref_idx is None:
                 continue
 
             # Sweep -> CHoCH arası ekstrem kontrolü (sonrasında gövdeyle geçilmemiş olmalı)
@@ -210,16 +208,18 @@ class SweepChochReversalStrategy(BaseStrategy):
                 if swp.direction == Direction.BUY:
                     gap = bars[k].low - bars[k - 2].high
                     if gap > 0 and bars[k - 1].close > bars[k - 2].high and (atr_now <= 0 or gap >= p.fvg_min_gap_atr * atr_now):
-                        leg_fvg = (k - 1, bars[k].low, bars[k - 2].high)
+                        leg_fvg = (k - 2, bars[k].low, bars[k - 2].high)
                         break
                 else:
                     gap = bars[k - 2].low - bars[k].high
                     if gap > 0 and bars[k - 1].close < bars[k - 2].low and (atr_now <= 0 or gap >= p.fvg_min_gap_atr * atr_now):
-                        leg_fvg = (k - 1, bars[k - 2].low, bars[k].high)
+                        leg_fvg = (k - 2, bars[k - 2].low, bars[k].high)
                         break
 
-            found_setup = (swp, choch_idx, choch_level, sweep_ext, leg_fvg)
+            found_setup = (swp, choch_idx, choch_level, choch_ref_idx, sweep_ext, leg_fvg)
             break
+
+        overlays = self._compose_overlays(bars, p, swings, sweeps, found_setup)
 
         if found_setup is None:
             return StrategyDecision(
@@ -239,7 +239,7 @@ class SweepChochReversalStrategy(BaseStrategy):
                 overlays=overlays,
             )
 
-        swp, choch_idx, choch_level, sweep_ext, leg_fvg = found_setup
+        swp, choch_idx, choch_level, _choch_ref_idx, sweep_ext, leg_fvg = found_setup
         zone_top = leg_fvg[1] if leg_fvg else max(choch_level, sweep_ext)
         zone_bottom = leg_fvg[2] if leg_fvg else min(choch_level, sweep_ext)
 
@@ -343,3 +343,147 @@ class SweepChochReversalStrategy(BaseStrategy):
             checklist=checklist,
             overlays=overlays,
         )
+
+    def _compose_overlays(
+        self,
+        bars: list[OHLCVBar],
+        p: SweepChochParams,
+        swings: list[_Swing],
+        sweeps: list[_Sweep],
+        found_setup: tuple[_Sweep, int, float, int, float, tuple[int, float, float] | None] | None,
+    ) -> dict[str, Any]:
+        out = empty_overlays(self.id)
+        if not bars:
+            return out
+        last_t = int(bars[-1].timestamp.timestamp())
+        out["swings"] = [
+            {
+                "time": int(bars[s.idx].timestamp.timestamp()),
+                "price": round(float(s.price), 6),
+                "direction": "high" if s.kind == "H" else "low",
+                "label": "SH" if s.kind == "H" else "SL",
+            }
+            for s in swings[-24:]
+        ]
+
+        if found_setup is not None:
+            swp, choch_idx, choch_level, choch_ref_idx, _sweep_ext, leg_fvg = found_setup
+            dir_str = "bullish" if swp.direction == Direction.BUY else "bearish"
+            sw_t = int(bars[swp.sw_idx].timestamp.timestamp())
+            swp_t = int(bars[swp.idx].timestamp.timestamp())
+            choch_ref_t = int(bars[choch_ref_idx].timestamp.timestamp())
+            choch_t = int(bars[choch_idx].timestamp.timestamp())
+
+            out["liquidity"].append(
+                {
+                    "kind": "liquidity",
+                    "direction": dir_str,
+                    "start_time": sw_t,
+                    "end_time": swp_t,
+                    "price": round(float(swp.swept_price), 6),
+                    "swept": True,
+                    "label": "SSL Sweep" if swp.direction == Direction.BUY else "BSL Sweep",
+                    "role": "primary",
+                    "color": "#f59e0b",
+                    "line_style": "dashed",
+                    "line_width": 1.6,
+                }
+            )
+            out["bos_choch"].append(
+                {
+                    "kind": "choch",
+                    "direction": dir_str,
+                    "start_time": choch_ref_t,
+                    "end_time": choch_t,
+                    "price": round(float(choch_level), 6),
+                    "label": "CHoCH+" if swp.direction == Direction.BUY else "CHoCH-",
+                    "role": "primary",
+                    "color": "#60a5fa",
+                    "line_style": "solid",
+                    "line_width": 1.8,
+                }
+            )
+            out["markers"].append(
+                {
+                    "time": swp_t,
+                    "position": "belowBar" if swp.direction == Direction.BUY else "aboveBar",
+                    "shape": "arrowUp" if swp.direction == Direction.BUY else "arrowDown",
+                    "color": "#22c55e" if swp.direction == Direction.BUY else "#ef4444",
+                    "text": "SWEEP",
+                }
+            )
+            if leg_fvg is not None:
+                f_idx, f_top, f_bot = leg_fvg
+                out["fvgs"].append(
+                    {
+                        "kind": "fvg",
+                        "direction": dir_str,
+                        "start_time": int(bars[f_idx].timestamp.timestamp()),
+                        "end_time": last_t,
+                        "top": round(float(f_top), 6),
+                        "bottom": round(float(f_bot), 6),
+                        "mitigated": False,
+                        "label": "Bacak FVG",
+                        "role": "primary",
+                        "fill_color": "rgba(168, 85, 247, 0.22)" if swp.direction == Direction.BUY else "rgba(217, 70, 239, 0.22)",
+                        "border_color": "rgba(192, 132, 252, 0.95)" if swp.direction == Direction.BUY else "rgba(232, 121, 249, 0.95)",
+                        "line_style": "solid",
+                        "line_width": 1.6,
+                    }
+                )
+                out["suppress_setup_zone_box"] = True
+        else:
+            for swp in sweeps[-3:]:
+                dir_str = "bullish" if swp.direction == Direction.BUY else "bearish"
+                sw_t = int(bars[swp.sw_idx].timestamp.timestamp())
+                swp_t = int(bars[swp.idx].timestamp.timestamp())
+                out["liquidity"].append(
+                    {
+                        "kind": "liquidity",
+                        "direction": dir_str,
+                        "start_time": sw_t,
+                        "end_time": swp_t,
+                        "price": round(float(swp.swept_price), 6),
+                        "swept": True,
+                        "label": "SSL Sweep" if swp.direction == Direction.BUY else "BSL Sweep",
+                        "role": "context",
+                        "color": "rgba(250, 204, 21, 0.55)",
+                        "line_style": "dashed",
+                        "line_width": 1.0,
+                    }
+                )
+                out["markers"].append(
+                    {
+                        "time": swp_t,
+                        "position": "belowBar" if swp.direction == Direction.BUY else "aboveBar",
+                        "shape": "arrowUp" if swp.direction == Direction.BUY else "arrowDown",
+                        "color": "rgba(34, 197, 94, 0.65)" if swp.direction == Direction.BUY else "rgba(239, 68, 68, 0.65)",
+                        "text": "SWP",
+                    }
+                )
+
+        out["layers_meta"] = [
+            make_layer_meta("liquidity", "Sweep", default_visible=True, color="amber", count=len(out["liquidity"])),
+            make_layer_meta("bos", "CHoCH", default_visible=True, color="blue", count=len(out["bos_choch"])),
+            make_layer_meta("fvg", "Bacak FVG", default_visible=True, color="purple", count=len(out["fvgs"])),
+            make_layer_meta("markers", "SWEEP Oku", default_visible=True, color="emerald", count=len(out["markers"])),
+            make_layer_meta("swings", f"Swing k={p.swing_k}", default_visible=False, color="rose", count=len(out["swings"])),
+        ]
+        return out
+
+    def build_overlays(self, ctx: StrategyContext, decision: StrategyDecision) -> dict[str, Any]:
+        if isinstance(decision.overlays, dict) and decision.overlays.get("layers_meta"):
+            return dict(decision.overlays)
+        p: SweepChochParams = self.parse_params(ctx.params)  # type: ignore[assignment]
+        if len(ctx.bars) < 40:
+            out = empty_overlays(self.id)
+            out["layers_meta"] = [
+                make_layer_meta("liquidity", "Sweep", default_visible=True, color="amber", count=0),
+                make_layer_meta("bos", "CHoCH", default_visible=True, color="blue", count=0),
+                make_layer_meta("fvg", "Bacak FVG", default_visible=True, color="purple", count=0),
+                make_layer_meta("markers", "SWEEP Oku", default_visible=True, color="emerald", count=0),
+                make_layer_meta("swings", f"Swing k={p.swing_k}", default_visible=False, color="rose", count=0),
+            ]
+            return out
+        dec = self.evaluate(ctx)
+        return dict(dec.overlays) if isinstance(dec.overlays, dict) else empty_overlays(self.id)

@@ -17,7 +17,14 @@ import {
 } from 'lucide-react';
 import { DynamicParamsForm } from '../components/DynamicParamsForm';
 import { api } from '../services/api';
-import type { GlobalSettings, OperationsSummary, StrategyMeta } from '../types';
+import type { GlobalSettings, OperationsSummary, StrategyMeta, StrategyRiskConfig } from '../types';
+
+const DEFAULT_RISK_CFG: StrategyRiskConfig = {
+  sl_mode: 'strategy',
+  sl_value: null,
+  tp_mode: 'rr',
+  tp_value: null,
+};
 
 const TIMEFRAMES = ['1m', '5m', '15m', '30m', '1h', '4h', '1d'];
 const SCAN_TIMEFRAMES = ['5m', '15m', '30m', '1h', '4h', '1d'];
@@ -51,6 +58,7 @@ export const StrategiesPage: React.FC<Props> = ({
   const [draftTf, setDraftTf] = useState<string>('15m');
   const [draftEnabled, setDraftEnabled] = useState<boolean>(true);
   const [draftAutopilot, setDraftAutopilot] = useState<boolean>(true);
+  const [draftRisk, setDraftRisk] = useState<StrategyRiskConfig>({ ...DEFAULT_RISK_CFG });
 
   const [globalDraft, setGlobalDraft] = useState<GlobalSettings | null>(globalSettings);
   const [busy, setBusy] = useState(false);
@@ -91,6 +99,9 @@ export const StrategiesPage: React.FC<Props> = ({
     setDraftTf(selected.default_timeframe || selected.recommended_timeframe || '15m');
     setDraftEnabled(selected.enabled);
     setDraftAutopilot(selected.autopilot_enabled ?? true);
+    setDraftRisk(
+      selected.risk_config ? { ...DEFAULT_RISK_CFG, ...selected.risk_config } : { ...DEFAULT_RISK_CFG }
+    );
   }, [selected]);
 
   useEffect(() => {
@@ -114,6 +125,7 @@ export const StrategiesPage: React.FC<Props> = ({
         autopilot_enabled: draftAutopilot,
         default_timeframe: draftTf,
         params: draftParams,
+        risk_config: draftRisk,
       });
       await onRefreshAll();
       flash(
@@ -542,6 +554,110 @@ export const StrategiesPage: React.FC<Props> = ({
                       className="h-4 w-4 accent-blue-500"
                     />
                   </label>
+                </div>
+
+                {/* Stratejiye Özel Varsayılan SL / TP Politikası */}
+                <div className="rounded-lg border border-slate-800 bg-[#090e18] p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-slate-200">
+                      Stratejiye Özel Varsayılan SL / TP
+                    </span>
+                    <span className="text-[10px] text-slate-500">
+                      Boş bırakılırsa yapısal SL ve global R:R kullanılır
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="flex items-center gap-2">
+                      <div className="flex-1">
+                        <label className="text-[10px] text-slate-400">Stop Loss (SL) Modu</label>
+                        <select
+                          value={draftRisk.sl_mode}
+                          onChange={(e) => {
+                            const m = e.target.value as StrategyRiskConfig['sl_mode'];
+                            setDraftRisk((prev) => ({
+                              ...prev,
+                              sl_mode: m,
+                              sl_value:
+                                m === 'strategy'
+                                  ? null
+                                  : prev.sl_value ?? (m === 'atr' ? 1.5 : m === 'pips' ? 20 : 0.5),
+                            }));
+                          }}
+                          className="mt-1 w-full rounded-md border border-slate-700 bg-[#070b12] px-2 py-1 text-xs text-slate-100"
+                        >
+                          <option value="strategy">Strateji Yapısal SL</option>
+                          <option value="atr">ATR Çarpanı (×ATR)</option>
+                          <option value="pips">Sabit Pip</option>
+                          <option value="pct">Yüzde (%)</option>
+                        </select>
+                      </div>
+                      {draftRisk.sl_mode !== 'strategy' && (
+                        <div className="w-24">
+                          <label className="text-[10px] text-slate-400">SL Değeri</label>
+                          <input
+                            type="number"
+                            step={draftRisk.sl_mode === 'pips' ? 1 : 0.1}
+                            min={0.05}
+                            value={draftRisk.sl_value ?? ''}
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value);
+                              setDraftRisk((prev) => ({
+                                ...prev,
+                                sl_value: Number.isNaN(v) || v <= 0 ? null : v,
+                              }));
+                            }}
+                            className="font-num mt-1 w-full rounded-md border border-slate-700 bg-[#070b12] px-2 py-1 text-xs text-rose-300"
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <div className="flex-1">
+                        <label className="text-[10px] text-slate-400">Take Profit (TP) Modu</label>
+                        <select
+                          value={draftRisk.tp_mode}
+                          onChange={(e) => {
+                            const m = e.target.value as StrategyRiskConfig['tp_mode'];
+                            setDraftRisk((prev) => ({
+                              ...prev,
+                              tp_mode: m,
+                              tp_value:
+                                m === 'rr'
+                                  ? prev.tp_value
+                                  : prev.tp_value ?? (m === 'atr' ? 3.0 : m === 'pips' ? 40 : 1.0),
+                            }));
+                          }}
+                          className="mt-1 w-full rounded-md border border-slate-700 bg-[#070b12] px-2 py-1 text-xs text-slate-100"
+                        >
+                          <option value="rr">R:R Çarpanı (×R)</option>
+                          <option value="atr">ATR Çarpanı (×ATR)</option>
+                          <option value="pips">Sabit Pip</option>
+                          <option value="pct">Yüzde (%)</option>
+                        </select>
+                      </div>
+                      <div className="w-24">
+                        <label className="text-[10px] text-slate-400">
+                          {draftRisk.tp_mode === 'rr' ? 'TP (R)' : 'TP Değeri'}
+                        </label>
+                        <input
+                          type="number"
+                          step={draftRisk.tp_mode === 'pips' ? 1 : 0.25}
+                          min={0.1}
+                          placeholder={draftRisk.tp_mode === 'rr' ? 'Global' : ''}
+                          value={draftRisk.tp_value ?? ''}
+                          onChange={(e) => {
+                            const v = parseFloat(e.target.value);
+                            setDraftRisk((prev) => ({
+                              ...prev,
+                              tp_value: Number.isNaN(v) || v <= 0 ? null : v,
+                            }));
+                          }}
+                          className="font-num mt-1 w-full rounded-md border border-slate-700 bg-[#070b12] px-2 py-1 text-xs text-emerald-300 placeholder:text-slate-600"
+                        />
+                      </div>
+                    </div>
+                  </div>
                 </div>
 
                 {/* Dinamik Strateji Parametre Varsayılanları */}

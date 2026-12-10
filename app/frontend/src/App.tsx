@@ -368,6 +368,7 @@ export function App() {
             strategies={usableStrategies}
             globalSettings={globalSettings}
             timezone={timezone}
+            onStrategiesUpdated={loadStrategies}
           />
         )}
       </main>

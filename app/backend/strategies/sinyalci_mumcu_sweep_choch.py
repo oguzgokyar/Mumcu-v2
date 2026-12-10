@@ -24,8 +24,13 @@ from typing import Any, Literal, Sequence
 from pydantic import BaseModel, Field
 
 from app.backend.common.types import Direction, OHLCVBar, StrategyDecision
-from app.backend.engine.smc_causal import calculate_atr, compute_smc_overlays
-from app.backend.strategies.base import BaseStrategy, StrategyContext
+from app.backend.engine.smc_causal import calculate_atr
+from app.backend.strategies.base import (
+    BaseStrategy,
+    StrategyContext,
+    empty_overlays,
+    make_layer_meta,
+)
 
 SWEEP_WEIGHTS = {"sweep_choch": 40, "confirm": 20, "r_band": 25}
 
@@ -475,56 +480,69 @@ def sm_evaluate(
     )
 
 
-def _merge_anatomy_overlays(
-    base_overlays: dict[str, list[dict[str, Any]]],
+def _build_sm_chart_overlays(
+    strategy_id: str,
     bars: Sequence[OHLCVBar],
+    p: SinyalciMumcuSweepParams,
+    sw_list: Sequence[SmSwing],
     setup: SmSetup | None,
     barrier: dict[str, Any] | None,
-) -> dict[str, list[dict[str, Any]]]:
-    """Mevcut SMC overlay'lerine Sinyalci Mumcu anatomi katmanlarını (Sweep, CHoCH, Bacak FVG, Bariyer) ekler."""
-    zones = list(base_overlays.get("zones") or [])
-    lines = list(base_overlays.get("lines") or [])
-    markers = list(base_overlays.get("markers") or [])
+) -> dict[str, Any]:
+    """Yalnızca Sinyalci Mumcu Paket A çekirdeğinin kendi göstergelerini standart ChartOverlays biçiminde üretir."""
+    out = empty_overlays(strategy_id)
+    if not bars:
+        return out
 
-    if setup is not None and bars:
+    last_t = int(bars[-1].timestamp.timestamp())
+    swings_out = [
+        {
+            "time": int(sw.timestamp.timestamp()),
+            "price": round(float(sw.price), 6),
+            "direction": "high" if sw.kind == "H" else "low",
+            "label": "SH" if sw.kind == "H" else "SL",
+        }
+        for sw in sw_list[-24:]
+    ]
+    out["swings"] = swings_out
+
+    if setup is not None:
         dir_str = "bullish" if setup.direction == "BULL" else "bearish"
-        last_t = int(bars[-1].timestamp.timestamp())
         swept_t = int(setup.swept_swing_time.timestamp())
         swp_t = int(setup.sweep_time.timestamp())
         choch_ref_t = int(setup.choch_ref_time.timestamp())
         choch_t = int(bars[setup.choch_idx].timestamp.timestamp())
         fvg_start_t = int(bars[setup.fvg_start_idx].timestamp.timestamp())
 
-        lines.append(
+        out["liquidity"].append(
             {
                 "kind": "liquidity",
                 "direction": dir_str,
                 "start_time": swept_t,
                 "end_time": swp_t,
                 "price": round(setup.swept_level, 6),
+                "swept": True,
                 "label": "SSL Sweep" if setup.direction == "BULL" else "BSL Sweep",
+                "role": "primary",
+                "color": "#f59e0b",
+                "line_style": "dashed",
+                "line_width": 1.6,
             }
         )
-        lines.append(
+        out["bos_choch"].append(
             {
                 "kind": "choch",
                 "direction": dir_str,
                 "start_time": choch_ref_t,
                 "end_time": choch_t,
                 "price": round(setup.choch_level, 6),
-                "label": "CHoCH+",
-            }
-            if setup.direction == "BULL"
-            else {
-                "kind": "choch",
-                "direction": dir_str,
-                "start_time": choch_ref_t,
-                "end_time": choch_t,
-                "price": round(setup.choch_level, 6),
-                "label": "CHoCH-",
+                "label": "CHoCH+" if setup.direction == "BULL" else "CHoCH-",
+                "role": "primary",
+                "color": "#38bdf8",
+                "line_style": "solid",
+                "line_width": 1.8,
             }
         )
-        zones.append(
+        out["fvgs"].append(
             {
                 "kind": "fvg",
                 "direction": dir_str,
@@ -534,9 +552,14 @@ def _merge_anatomy_overlays(
                 "bottom": round(setup.fvg_bottom, 6),
                 "mitigated": False,
                 "label": "SM Bacak FVG",
+                "role": "primary",
+                "fill_color": "rgba(168, 85, 247, 0.22)" if setup.direction == "BULL" else "rgba(217, 70, 239, 0.22)",
+                "border_color": "rgba(192, 132, 252, 0.95)" if setup.direction == "BULL" else "rgba(232, 121, 249, 0.95)",
+                "line_style": "solid",
+                "line_width": 1.6,
             }
         )
-        markers.append(
+        out["markers"].append(
             {
                 "time": swp_t,
                 "position": "belowBar" if setup.direction == "BULL" else "aboveBar",
@@ -547,23 +570,62 @@ def _merge_anatomy_overlays(
         )
         if barrier is not None:
             b_ts = int(barrier["timestamp"].timestamp())
-            lines.append(
+            out["liquidity"].append(
                 {
                     "kind": "liquidity",
                     "direction": "neutral",
                     "start_time": b_ts,
                     "end_time": last_t,
                     "price": round(float(barrier["price"]), 6),
+                    "swept": False,
                     "label": f"Ön {barrier['kind']}",
+                    "role": "context",
+                    "color": "#94a3b8",
+                    "line_style": "dotted",
+                    "line_width": 1.2,
+                }
+            )
+        out["suppress_setup_zone_box"] = True
+    else:
+        # Aktif setup yokken son birkaç süpürmeyi sade bağlam olarak göster
+        recent_sweeps = sm_detect_sweeps(bars, sw_list, p.sweep_lookback_bars)[-3:]
+        for swp in recent_sweeps:
+            dir_str = "bullish" if swp.direction == "BULL" else "bearish"
+            sw_ts = int(bars[swp.sw_idx].timestamp.timestamp())
+            swp_t = int(swp.timestamp.timestamp())
+            out["liquidity"].append(
+                {
+                    "kind": "liquidity",
+                    "direction": dir_str,
+                    "start_time": sw_ts,
+                    "end_time": swp_t,
+                    "price": round(swp.swept_level, 6),
+                    "swept": True,
+                    "label": "SSL Sweep" if swp.direction == "BULL" else "BSL Sweep",
+                    "role": "context",
+                    "color": "rgba(250, 204, 21, 0.55)",
+                    "line_style": "dashed",
+                    "line_width": 1.0,
+                }
+            )
+            out["markers"].append(
+                {
+                    "time": swp_t,
+                    "position": "belowBar" if swp.direction == "BULL" else "aboveBar",
+                    "shape": "arrowUp" if swp.direction == "BULL" else "arrowDown",
+                    "color": "rgba(34, 197, 94, 0.65)" if swp.direction == "BULL" else "rgba(239, 68, 68, 0.65)",
+                    "text": "SWP",
                 }
             )
 
-    return {
-        **base_overlays,
-        "zones": zones,
-        "lines": lines,
-        "markers": markers,
-    }
+    out["layers_meta"] = [
+        make_layer_meta("liquidity", "Sweep & Bariyer", default_visible=True, color="amber", count=len(out["liquidity"])),
+        make_layer_meta("bos", "CHoCH", default_visible=True, color="blue", count=len(out["bos_choch"])),
+        make_layer_meta("fvg", "SM Bacak FVG", default_visible=True, color="purple", count=len(out["fvgs"])),
+        make_layer_meta("markers", "SWEEP Oku", default_visible=True, color="emerald", count=len(out["markers"])),
+        make_layer_meta("swings", f"Swing k={p.swing_k}", default_visible=False, color="rose", count=len(out["swings"])),
+    ]
+    return out
 
 
 class SinyalciMumcuSweepChochStrategy(BaseStrategy):
@@ -601,14 +663,6 @@ class SinyalciMumcuSweepChochStrategy(BaseStrategy):
         last_bar = bars[-1]
         live = ctx.live_price if ctx.live_price > 0 else last_bar.close
 
-        # Kokpit overlay desteği (cache paylaşımlı)
-        cache_key = (5, False)
-        bundle = ctx.smc_cache.get(cache_key)
-        if bundle is None:
-            bundle = compute_smc_overlays(bars, swing_length=5)
-            ctx.smc_cache[cache_key] = bundle
-        base_overlays = bundle.get("overlays") or {}
-
         ev = sm_evaluate(bars, live_price=live, p=p)
         bd = {
             "sweep_choch": SWEEP_WEIGHTS["sweep_choch"] if ev.code in (None, "WAIT_ZONE", "R_BAND") else 0,
@@ -616,8 +670,10 @@ class SinyalciMumcuSweepChochStrategy(BaseStrategy):
             "r_band": SWEEP_WEIGHTS["r_band"] if ev.code is None else 0,
         }
         score = sum(bd.values())
+        sw_list = sm_swings(bars, p.swing_k)
 
         if ev.setup is None:
+            overlays = _build_sm_chart_overlays(self.id, bars, p, sw_list, None, None)
             return StrategyDecision(
                 strategy_id=self.id,
                 strategy_name=self.name,
@@ -633,15 +689,14 @@ class SinyalciMumcuSweepChochStrategy(BaseStrategy):
                 checklist=[
                     {"step": "Sweep + CHoCH + Bacak FVG", "ok": False, "detail": ev.reason},
                 ],
-                overlays=base_overlays,
+                overlays=overlays,
             )
 
         st = ev.setup
-        sw_list = sm_swings(bars, p.swing_k)
         barrier = sm_nearest_opposing_liquidity(
             bars[: st.choch_idx + 1], sw_list, st.direction, live, st.atr14
         )
-        overlays = _merge_anatomy_overlays(base_overlays, bars, st, barrier)
+        overlays = _build_sm_chart_overlays(self.id, bars, p, sw_list, st, barrier)
 
         # Anatomi teşhis metrikleri (sweep_anatomy.py)
         risk_dist = abs(live - st.sl)
@@ -764,3 +819,28 @@ class SinyalciMumcuSweepChochStrategy(BaseStrategy):
             checklist=checklist,
             overlays=overlays,
         )
+
+    def build_overlays(self, ctx: StrategyContext, decision: StrategyDecision) -> dict[str, Any]:
+        if isinstance(decision.overlays, dict) and decision.overlays.get("layers_meta"):
+            return dict(decision.overlays)
+        p: SinyalciMumcuSweepParams = self.parse_params(ctx.params)  # type: ignore[assignment]
+        bars = ctx.bars
+        if len(bars) < p.min_bars:
+            out = empty_overlays(self.id)
+            out["layers_meta"] = [
+                make_layer_meta("liquidity", "Sweep & Bariyer", default_visible=True, color="amber", count=0),
+                make_layer_meta("bos", "CHoCH", default_visible=True, color="blue", count=0),
+                make_layer_meta("fvg", "SM Bacak FVG", default_visible=True, color="purple", count=0),
+                make_layer_meta("markers", "SWEEP Oku", default_visible=True, color="emerald", count=0),
+                make_layer_meta("swings", f"Swing k={p.swing_k}", default_visible=False, color="rose", count=0),
+            ]
+            return out
+        live = ctx.live_price if ctx.live_price > 0 else bars[-1].close
+        ev = sm_evaluate(bars, live_price=live, p=p)
+        sw_list = sm_swings(bars, p.swing_k)
+        barrier = (
+            sm_nearest_opposing_liquidity(bars[: ev.setup.choch_idx + 1], sw_list, ev.setup.direction, live, ev.setup.atr14)
+            if ev.setup is not None
+            else None
+        )
+        return _build_sm_chart_overlays(self.id, bars, p, sw_list, ev.setup, barrier)

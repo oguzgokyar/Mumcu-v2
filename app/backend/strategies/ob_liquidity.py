@@ -8,11 +8,19 @@ Akış (sıfır look-ahead):
 
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 from app.backend.common.types import Direction, StrategyDecision
 from app.backend.engine.smc_causal import compute_smc_overlays
-from app.backend.strategies.base import BaseStrategy, StrategyContext
+from app.backend.strategies.base import (
+    BaseStrategy,
+    StrategyContext,
+    empty_overlays,
+    make_layer_meta,
+    tag_overlay_item,
+)
 
 
 class ObLiquidityParams(BaseModel):
@@ -36,8 +44,7 @@ class ObLiquidityStrategy(BaseStrategy):
     params_model = ObLiquidityParams
 
     def evaluate(self, ctx: StrategyContext) -> StrategyDecision:
-        p = self.parse_params(ctx.params)
-        assert isinstance(p, ObLiquidityParams)
+        p: ObLiquidityParams = self.parse_params(ctx.params)  # type: ignore[assignment]
         bars = ctx.bars
         n = len(bars)
 
@@ -219,3 +226,72 @@ class ObLiquidityStrategy(BaseStrategy):
             checklist=checklist,
             overlays=overlays,
         )
+
+    def build_overlays(self, ctx: StrategyContext, decision: StrategyDecision) -> dict[str, Any]:
+        """Yalnızca Taze Order Block + Likidite/Sweep (+ opsiyonel Swings); FVG ve BOS çizilmez."""
+        p: ObLiquidityParams = self.parse_params(ctx.params)  # type: ignore[assignment]
+        out = empty_overlays(self.id)
+        bars = ctx.bars
+        n = len(bars)
+
+        if n >= max(40, p.swing_length * 2 + 10):
+            cache_key = (p.swing_length, False)
+            bundle = ctx.smc_cache.get(cache_key)
+            if bundle is None:
+                bundle = compute_smc_overlays(bars, swing_length=p.swing_length)
+                ctx.smc_cache[cache_key] = bundle
+
+            atr_list = bundle["atr"]
+            atr_now = float(atr_list[-1]) if atr_list else 0.0
+            live = ctx.live_price if ctx.live_price > 0 else bars[-1].close
+            all_obs = bundle.get("all_obs") or []
+            all_liq = bundle.get("all_liquidity") or []
+            raw_ov = bundle.get("overlays") or {}
+
+            active_obs = [
+                ob
+                for ob in all_obs
+                if not ob["mitigated"] and (n - 1 - ob["index"]) <= p.ob_max_age_bars
+            ]
+            pad = p.zone_pad_atr * atr_now
+            touched_obs = [
+                ob for ob in active_obs if (ob["bottom"] - pad) <= live <= (ob["top"] + pad)
+            ]
+            selected_ob = touched_obs[-1] if touched_obs else (active_obs[-1] if active_obs else None)
+
+            ob_pool = active_obs[-4:]
+            if selected_ob is not None and selected_ob not in ob_pool:
+                ob_pool.append(selected_ob)
+            out["obs"] = [
+                tag_overlay_item(
+                    ob,
+                    role="primary" if (selected_ob is not None and ob is selected_ob) else "context",
+                    label=f"{ob['label']} (Hedef)" if (selected_ob is not None and ob is selected_ob) else ob["label"],
+                    line_style="solid" if (selected_ob is not None and ob is selected_ob) else "dashed",
+                    line_width=1.6 if (selected_ob is not None and ob is selected_ob) else 1.0,
+                )
+                for ob in ob_pool
+            ]
+
+            recent_liq = [
+                lq
+                for lq in all_liq
+                if (n - 1 - (lq["swept_index"] or lq["end_index"])) <= p.ob_max_age_bars
+            ][-5:]
+            out["liquidity"] = [
+                tag_overlay_item(
+                    lq,
+                    role="primary" if (lq.get("swept") or idx == len(recent_liq) - 1) else "context",
+                    line_width=1.5 if lq.get("swept") else 1.0,
+                )
+                for idx, lq in enumerate(recent_liq)
+            ]
+            out["swings"] = list(raw_ov.get("swings") or [])[-24:]
+            out["suppress_setup_zone_box"] = selected_ob is not None
+
+        out["layers_meta"] = [
+            make_layer_meta("ob", "Taze OB", default_visible=True, color="cyan", count=len(out["obs"])),
+            make_layer_meta("liquidity", "Likidite / Sweep", default_visible=True, color="amber", count=len(out["liquidity"])),
+            make_layer_meta("swings", f"Swing ({p.swing_length})", default_visible=False, color="rose", count=len(out["swings"])),
+        ]
+        return out

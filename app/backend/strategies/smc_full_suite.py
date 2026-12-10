@@ -21,13 +21,20 @@ from pydantic import BaseModel, Field
 
 from app.backend.common.types import Direction, StrategyDecision
 from app.backend.engine.smc_causal import (
+    build_smc_confluence_overlay_lines,
     compute_smc_overlays,
     compute_smc_previous_hl,
     compute_smc_retracements,
     compute_smc_sessions,
     is_in_smc_session_utc,
 )
-from app.backend.strategies.base import BaseStrategy, StrategyContext
+from app.backend.strategies.base import (
+    BaseStrategy,
+    StrategyContext,
+    empty_overlays,
+    make_layer_meta,
+    tag_overlay_item,
+)
 
 
 class SmcFullSuiteParams(BaseModel):
@@ -659,3 +666,138 @@ class SmcFullSuiteStrategy(BaseStrategy):
             checklist=checklist,
             overlays=overlays,
         )
+
+    def build_overlays(self, ctx: StrategyContext, decision: StrategyDecision) -> dict[str, Any]:
+        """SMC Full Suite'in kendi parametreleriyle (swing_length, join_consecutive_fvg, poi_mode, HTF) filtrelenmiş overlay'leri."""
+        p: SmcFullSuiteParams = self.parse_params(ctx.params)  # type: ignore[assignment]
+        out = empty_overlays(self.id)
+        bars = ctx.bars
+        n = len(bars)
+
+        if n >= max(45, p.swing_length * 2 + 12):
+            cache_key = (p.swing_length, p.join_consecutive_fvg)
+            bundle = ctx.smc_cache.get(cache_key)
+            if bundle is None:
+                bundle = compute_smc_overlays(
+                    bars,
+                    swing_length=p.swing_length,
+                    join_consecutive_fvg=p.join_consecutive_fvg,
+                )
+                ctx.smc_cache[cache_key] = bundle
+
+            atr_list = bundle["atr"]
+            atr_now = float(atr_list[-1]) if atr_list else 0.0
+            live = ctx.live_price if ctx.live_price > 0 else bars[-1].close
+            all_bos = bundle.get("all_bos_choch") or []
+            all_obs = bundle.get("all_obs") or []
+            all_fvgs = bundle.get("all_fvgs") or []
+            all_liq = bundle.get("all_liquidity") or []
+            raw_ov = bundle.get("overlays") or {}
+
+            recent_bos = [b for b in all_bos if (n - 1 - b["broken_index"]) <= p.bos_lookback_bars]
+            latest_bos = recent_bos[-1] if recent_bos else None
+            bias_str = latest_bos["direction"] if latest_bos is not None else None
+
+            out["bos_choch"] = [
+                tag_overlay_item(
+                    b,
+                    role="primary" if (latest_bos is not None and b is latest_bos) else "context",
+                    line_style="solid" if (latest_bos is not None and b is latest_bos) else "dashed",
+                    line_width=1.8 if (latest_bos is not None and b is latest_bos) else 1.0,
+                )
+                for b in all_bos[-3:]
+            ]
+
+            active_obs = [
+                ob
+                for ob in all_obs
+                if not ob["mitigated"]
+                and (bias_str is None or ob["direction"] == bias_str)
+                and (n - 1 - ob["index"]) <= p.bos_lookback_bars * 2
+                and float(ob.get("strength", 0.0) or 0.0) >= p.min_ob_strength_pct
+            ]
+            active_fvgs = (
+                []
+                if p.poi_mode == "ob_only"
+                else [
+                    f
+                    for f in all_fvgs
+                    if not f["mitigated"]
+                    and (bias_str is None or f["direction"] == bias_str)
+                    and (n - 1 - f["index"]) <= p.bos_lookback_bars * 2
+                ]
+            )
+
+            pad = p.zone_pad_atr * atr_now
+            poi, _, _ = _select_poi(active_obs, active_fvgs, live, pad, atr_now, p.poi_mode)
+
+            ob_pool = active_obs[-4:]
+            out["obs"] = [
+                tag_overlay_item(
+                    ob,
+                    role="primary"
+                    if (
+                        poi is not None
+                        and "OB" in str(poi.get("kind", ""))
+                        and abs(float(ob["top"]) - float(poi["top"])) <= max(1e-6, atr_now * 0.6)
+                        and abs(float(ob["bottom"]) - float(poi["bottom"])) <= max(1e-6, atr_now * 0.6)
+                    )
+                    else "context",
+                    line_style="solid" if poi is not None else "dashed",
+                )
+                for ob in ob_pool
+            ]
+
+            fvg_pool = active_fvgs[-4:]
+            out["fvgs"] = [
+                tag_overlay_item(
+                    f,
+                    role="primary"
+                    if (
+                        poi is not None
+                        and "FVG" in str(poi.get("kind", ""))
+                        and abs(float(f["top"]) - float(poi["top"])) <= max(1e-6, atr_now * 0.6)
+                        and abs(float(f["bottom"]) - float(poi["bottom"])) <= max(1e-6, atr_now * 0.6)
+                    )
+                    else "context",
+                    line_style="solid" if poi is not None else "dashed",
+                )
+                for f in fvg_pool
+            ]
+
+            recent_liq = [
+                lq
+                for lq in all_liq
+                if (n - 1 - (lq["swept_index"] or lq["end_index"])) <= p.bos_lookback_bars * 2
+            ][-4:]
+            out["liquidity"] = [
+                tag_overlay_item(
+                    lq,
+                    role="primary" if lq.get("swept") else "context",
+                    line_width=1.5 if lq.get("swept") else 1.0,
+                )
+                for lq in recent_liq
+            ]
+            out["indicator_lines"] = build_smc_confluence_overlay_lines(
+                bars,
+                htf_timeframe=p.htf_timeframe,
+                swing_length=p.swing_length,
+            )
+            out["swings"] = list(raw_ov.get("swings") or [])[-24:]
+            out["suppress_setup_zone_box"] = poi is not None
+
+        meta = [
+            make_layer_meta("bos", "BOS/CHoCH", default_visible=True, color="emerald", count=len(out["bos_choch"])),
+            make_layer_meta("ob", "OB", default_visible=True, color="cyan", count=len(out["obs"])),
+        ]
+        if p.poi_mode != "ob_only":
+            meta.append(make_layer_meta("fvg", "FVG", default_visible=True, color="purple", count=len(out["fvgs"])))
+        meta.extend(
+            [
+                make_layer_meta("liquidity", "Likidite", default_visible=True, color="amber", count=len(out["liquidity"])),
+                make_layer_meta("indicators", f"HTF {p.htf_timeframe}", default_visible=True, color="sky", count=len(out["indicator_lines"])),
+                make_layer_meta("swings", f"Swing ({p.swing_length})", default_visible=False, color="rose", count=len(out["swings"])),
+            ]
+        )
+        out["layers_meta"] = meta
+        return out

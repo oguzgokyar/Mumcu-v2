@@ -1,6 +1,7 @@
 import type {
   AuditEvent,
   BacktestRunResult,
+  BacktestTagDef,
   BarData,
   GlobalSettings,
   HistoricalArchiveStatus,
@@ -13,6 +14,8 @@ import type {
   SignalItem,
   SmcOverlays,
   StrategyMeta,
+  StrategyRiskConfig,
+  TradeDossierResponse,
   TradeItem,
 } from '../types';
 
@@ -106,6 +109,7 @@ export const api = {
       autopilot_enabled?: boolean;
       default_timeframe?: string;
       params?: Record<string, unknown>;
+      risk_config?: StrategyRiskConfig;
     }
   ) =>
     request<{ strategy: StrategyMeta }>(`/strategies/${encodeURIComponent(strategyId)}/settings`, {
@@ -210,19 +214,85 @@ export const api = {
     symbol: string,
     timeframe: string,
     centerTime: number,
-    candleAlign?: string
+    options?:
+      | string
+      | {
+          candleAlign?: string;
+          strategyId?: string;
+          runId?: string;
+          entryTime?: number;
+        }
   ) => {
     const q = new URLSearchParams({
       symbol,
       timeframe,
       center_time: String(centerTime),
     });
-    if (candleAlign) q.set('candle_align', candleAlign);
-    return request<{ symbol: string; timeframe: string; bars: BarData[]; overlays: SmcOverlays }>(
-      `/backtest/bars-window?${q.toString()}`
-    );
+    if (typeof options === 'string') {
+      q.set('candle_align', options);
+    } else if (options) {
+      if (options.candleAlign) q.set('candle_align', options.candleAlign);
+      if (options.strategyId) q.set('strategy_id', options.strategyId);
+      if (options.runId) q.set('run_id', options.runId);
+      if (options.entryTime != null) q.set('entry_time', String(options.entryTime));
+    }
+    return request<{
+      symbol: string;
+      timeframe: string;
+      strategy_id?: string | null;
+      bars: BarData[];
+      overlays: SmcOverlays;
+    }>(`/backtest/bars-window?${q.toString()}`);
   },
+  listBacktestTags: (runId: string) =>
+    request<{ run_id: string; tags: BacktestTagDef[] }>(
+      `/backtest/runs/${encodeURIComponent(runId)}/tags`
+    ),
+  createBacktestTag: (runId: string, name: string, color = 'blue') =>
+    request<{ run_id: string; tags: BacktestTagDef[] }>(
+      `/backtest/runs/${encodeURIComponent(runId)}/tags`,
+      { method: 'POST', body: JSON.stringify({ name, color }) }
+    ),
+  deleteBacktestTag: (runId: string, tagName: string) =>
+    request<{ run_id: string; tags: BacktestTagDef[] }>(
+      `/backtest/runs/${encodeURIComponent(runId)}/tags/${encodeURIComponent(tagName)}`,
+      { method: 'DELETE' }
+    ),
+  updateTradeAnnotation: (
+    tradeUid: string,
+    body: {
+      run_id: string;
+      strategy_id: string;
+      trade_id: number;
+      tags: string[];
+      note: string;
+    }
+  ) =>
+    request<{
+      trade_uid: string;
+      tags: string[];
+      note: string;
+      run_tags: BacktestTagDef[];
+    }>(`/backtest/trades/${encodeURIComponent(tradeUid)}/annotation`, {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  getTradeDossier: (tradeUid: string, barsBefore = 25, barsAfter = 10) =>
+    request<TradeDossierResponse>(
+      `/backtest/trades/${encodeURIComponent(tradeUid)}/dossier?bars_before=${barsBefore}&bars_after=${barsAfter}`
+    ),
   getNewsStatus: () => request<{ status: NewsCalendarStatus }>('/historical/news-status'),
   syncHistoricalNews: (years = 4) =>
     request<{ status: NewsCalendarStatus }>(`/historical/sync-news?years=${years}`, { method: 'POST' }),
+  syncMissingData: (payload: {
+    symbol?: string | null;
+    years?: number;
+    include_archive?: boolean;
+    include_calendar?: boolean;
+    background?: boolean;
+  }) =>
+    request<Record<string, unknown>>('/data/sync-missing', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

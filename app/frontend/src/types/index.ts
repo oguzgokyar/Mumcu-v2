@@ -51,6 +51,13 @@ export interface StrategyField {
   default: unknown;
 }
 
+export interface StrategyRiskConfig {
+  sl_mode: 'strategy' | 'atr' | 'pips' | 'pct';
+  sl_value: number | null;
+  tp_mode: 'rr' | 'atr' | 'pips' | 'pct';
+  tp_value: number | null;
+}
+
 export interface StrategyMeta {
   id: string;
   name: string;
@@ -65,6 +72,7 @@ export interface StrategyMeta {
   required_indicators: string[];
   defaults: Record<string, unknown>;
   current_params: Record<string, unknown>;
+  risk_config?: StrategyRiskConfig;
   fields: StrategyField[];
   enabled: boolean;
   autopilot_enabled?: boolean;
@@ -88,7 +96,35 @@ export interface GlobalSettings {
   shields: ShieldConfig;
 }
 
+export type OverlayLayerKey =
+  | 'fvg'
+  | 'ob'
+  | 'bos'
+  | 'liquidity'
+  | 'swings'
+  | 'indicators'
+  | 'markers';
+
+export interface OverlayLayerMeta {
+  key: OverlayLayerKey;
+  label: string;
+  default_visible: boolean;
+  color: string;
+  count: number;
+}
+
+export interface OverlayMarker {
+  time: number;
+  position: 'aboveBar' | 'belowBar' | 'inBar';
+  shape: 'arrowUp' | 'arrowDown' | 'circle' | 'square';
+  color: string;
+  text: string;
+}
+
 export interface SmcOverlays {
+  strategy_id?: string | null;
+  layers_meta?: OverlayLayerMeta[];
+  suppress_setup_zone_box?: boolean;
   fvgs: Array<{
     start_time: number;
     end_time: number;
@@ -97,6 +133,11 @@ export interface SmcOverlays {
     direction: 'bullish' | 'bearish';
     mitigated: boolean;
     label: string;
+    role?: 'primary' | 'context';
+    fill_color?: string;
+    border_color?: string;
+    line_style?: 'solid' | 'dashed' | 'dotted';
+    line_width?: number;
   }>;
   obs: Array<{
     start_time: number;
@@ -107,6 +148,11 @@ export interface SmcOverlays {
     mitigated: boolean;
     strength?: number;
     label: string;
+    role?: 'primary' | 'context';
+    fill_color?: string;
+    border_color?: string;
+    line_style?: 'solid' | 'dashed' | 'dotted';
+    line_width?: number;
   }>;
   bos_choch: Array<{
     kind: 'bos' | 'choch';
@@ -115,6 +161,10 @@ export interface SmcOverlays {
     price: number;
     direction: 'bullish' | 'bearish';
     label: string;
+    role?: 'primary' | 'context';
+    color?: string;
+    line_style?: 'solid' | 'dashed' | 'dotted';
+    line_width?: number;
   }>;
   swings: Array<{
     time: number;
@@ -126,9 +176,13 @@ export interface SmcOverlays {
     start_time: number;
     end_time: number;
     price: number;
-    direction: 'bullish' | 'bearish';
+    direction: 'bullish' | 'bearish' | 'neutral';
     swept: boolean;
     label: string;
+    role?: 'primary' | 'context';
+    color?: string;
+    line_style?: 'solid' | 'dashed' | 'dotted';
+    line_width?: number;
   }>;
   indicator_lines?: Array<{
     id: string;
@@ -137,6 +191,7 @@ export interface SmcOverlays {
     lineWidth?: number;
     points: Array<{ time: number; value: number }>;
   }>;
+  markers?: OverlayMarker[];
 }
 
 export interface StrategyDecisionView {
@@ -369,23 +424,83 @@ export interface BacktestMetrics {
   sharpe_ratio: number;
 }
 
+export interface BacktestTagDef {
+  run_id: string;
+  name: string;
+  color: string;
+  created_at?: string;
+}
+
 export interface BacktestTrade {
   id: number;
+  trade_uid?: string;
   strategy_id: string;
   strategy_name: string;
   symbol: string;
+  timeframe?: string;
   direction: 'BUY' | 'SELL';
   entry_time: number;
   exit_time: number;
+  hold_bars?: number;
   entry_price: number;
   exit_price: number;
   stop_loss: number;
   take_profit: number;
   lot_size: number;
+  gross_pnl?: number;
+  fee?: number;
   pnl: number;
   r_multiple: number;
+  mfe_r?: number;
+  mae_r?: number;
   exit_reason: string;
   reason: string;
+  tags?: string[];
+  note?: string;
+}
+
+export interface TradeDossierResponse {
+  run_id: string;
+  strategy_id: string;
+  trade_id: number;
+  ai_prompt: string;
+  dossier: {
+    trade_uid: string;
+    run_id: string;
+    symbol: string;
+    timeframe: string;
+    strategy_id: string;
+    strategy_name: string;
+    sl_tp_policy: string;
+    strategy_params: Record<string, unknown>;
+    trade: BacktestTrade & {
+      entry_time_utc?: string;
+      exit_time_utc?: string;
+      duration_hours?: number;
+      planned_rr?: number;
+      risk_pips?: number;
+    };
+    anatomy: {
+      decision_stage?: string | null;
+      decision_score?: number | null;
+      decision_reason?: string | null;
+      checklist: Array<{ step: string; ok: boolean; detail: string }>;
+      primary_fvgs: Array<Record<string, unknown>>;
+      primary_obs: Array<Record<string, unknown>>;
+      primary_bos_choch: Array<Record<string, unknown>>;
+      primary_liquidity: Array<Record<string, unknown>>;
+    };
+    tags: string[];
+    note: string;
+    ohlcv_window: Array<{
+      time_utc: string;
+      o: number;
+      h: number;
+      l: number;
+      c: number;
+      v: number;
+    }>;
+  };
 }
 
 export interface BacktestYearlyRow {
@@ -408,6 +523,22 @@ export interface NewsCalendarStatus {
   coverage_years: number;
 }
 
+export interface BacktestSymbolBreakdown {
+  symbol: string;
+  bars_count: number;
+  coverage_years: number;
+  warning?: string | null;
+  metrics: BacktestMetrics;
+  shield_stats?: {
+    blocked_by_news: number;
+    blocked_by_calendar: number;
+    blocked_by_session: number;
+    avg_spread_pips: number;
+  };
+  yearly_breakdown?: BacktestYearlyRow[];
+  equity_curve: Array<{ time: number; equity: number; drawdown_pct: number }>;
+}
+
 export interface BacktestStrategyResult {
   strategy_id: string;
   strategy_name: string;
@@ -419,6 +550,9 @@ export interface BacktestStrategyResult {
   end_time?: string | null;
   warning?: string | null;
   params: Record<string, unknown>;
+  risk_config?: StrategyRiskConfig;
+  sl_tp_label?: string;
+  overlays?: SmcOverlays;
   metrics: BacktestMetrics;
   shield_stats?: {
     blocked_by_news: number;
@@ -429,6 +563,7 @@ export interface BacktestStrategyResult {
   yearly_breakdown?: BacktestYearlyRow[];
   equity_curve: Array<{ time: number; equity: number; drawdown_pct: number }>;
   trades: BacktestTrade[];
+  symbol_breakdown?: BacktestSymbolBreakdown[];
 }
 
 export interface BacktestTimeframeChart {
@@ -461,6 +596,9 @@ export interface HistoricalArchiveStatus {
 export interface BacktestRunResult {
   run_id: string;
   symbol: string;
+  primary_symbol?: string;
+  symbols?: string[];
+  is_multi_symbol?: boolean;
   timeframe: string;
   primary_timeframe?: string;
   timeframe_mode?: 'strategy_default' | 'fixed';
@@ -479,11 +617,13 @@ export interface BacktestRunResult {
       strategy_id: string;
       strategy_name: string;
       timeframe?: string;
+      sl_tp_label?: string;
       bars_count?: number;
       warning?: string | null;
     }
   >;
   results: BacktestStrategyResult[];
+  run_tags?: BacktestTagDef[];
   data_health?: {
     volume_coverage_pct: number;
     volume_source: string;

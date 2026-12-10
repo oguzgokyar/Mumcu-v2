@@ -3,14 +3,13 @@ import {
   Activity,
   CheckCircle2,
   CircleDashed,
-  Layers,
   Plus,
   RefreshCw,
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import { ChartCanvas, type LayerVisibility } from '../components/ChartCanvas';
 import { DynamicParamsForm } from '../components/DynamicParamsForm';
+import { StrategyChartPanel } from '../components/StrategyChartPanel';
 import { api } from '../services/api';
 import type {
   InstrumentItem,
@@ -58,13 +57,6 @@ export const LiveCockpit: React.FC<Props> = ({
   const [draftParams, setDraftParams] = useState<Record<string, unknown>>({});
   const [savingParams, setSavingParams] = useState(false);
   const [newSym, setNewSym] = useState('');
-  const [layers, setLayers] = useState<LayerVisibility>({
-    fvg: true,
-    ob: true,
-    bos: true,
-    swings: false,
-    liquidity: true,
-  });
 
   // Blueprint §13: istek generation sayacı + AbortController (son seçim kazanır)
   const genRef = useRef(0);
@@ -256,12 +248,39 @@ export const LiveCockpit: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Ana Alan: Sol %72 Grafik + Sağ %28 Strateji Canlı Takip Paneli */}
+      {/* Ana Alan: Sol %72 Ortak Grafik Paneli + Sağ %28 Strateji Canlı Takip Paneli */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
-        {/* Grafik Kartı */}
-        <div className="lg:col-span-8 xl:col-span-9 flex flex-col rounded-xl border border-slate-800/80 bg-[#0a0f1a] overflow-hidden">
-          {/* Grafik Üst Barı: Fiyat + SMC Katman Rozetleri */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 px-3.5 py-2.5">
+        <StrategyChartPanel
+          className="lg:col-span-8 xl:col-span-9"
+          chartKey={`${symbol}-${timeframe}`}
+          strategyId={currentStrat?.id || strategyId}
+          strategyName={currentStrat?.name}
+          timeframe={timeframe}
+          strategyDefaultTimeframe={currentStrat?.default_timeframe || currentStrat?.recommended_timeframe}
+          bars={data?.bars || []}
+          overlays={data?.overlays}
+          liveTick={activeTick}
+          digits={digits}
+          timezone={timezone}
+          sourceLabel={data?.market_context?.data_health?.price_basis || data?.source}
+          onBarRollover={() => loadView(true, true)}
+          setupHighlight={
+            decision
+              ? {
+                  direction: decision.setup,
+                  stageCode: decision.stage_code,
+                  zoneTop: decision.zone_top,
+                  zoneBottom: decision.zone_bottom,
+                  entry: decision.entry_price,
+                  sl: decision.stop_loss,
+                  tp1: decision.take_profit_1,
+                  label: decision.strategy_name,
+                }
+              : null
+          }
+          openPositions={data?.open_positions || []}
+          height={480}
+          headerLeft={
             <div className="flex items-center gap-3">
               <div>
                 <div className="flex items-center gap-2">
@@ -296,96 +315,39 @@ export const LiveCockpit: React.FC<Props> = ({
                 </div>
               )}
             </div>
-
-            {/* SMC Katman Aç/Kapa */}
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Layers className="h-3.5 w-3.5 text-slate-500 mr-0.5" />
-              {(
-                [
-                  ['fvg', 'FVG', 'border-purple-500/50 bg-purple-500/15 text-purple-300'],
-                  ['ob', 'OB', 'border-cyan-500/50 bg-cyan-500/15 text-cyan-300'],
-                  ['bos', 'BOS/CHoCH', 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'],
-                  ['liquidity', 'Likidite', 'border-amber-500/50 bg-amber-500/15 text-amber-300'],
-                  ['swings', 'Swings', 'border-rose-500/50 bg-rose-500/15 text-rose-300'],
-                ] as const
-              ).map(([key, label, activeCls]) => (
-                <button
-                  key={key}
-                  onClick={() => setLayers((prev) => ({ ...prev, [key]: !prev[key] }))}
-                  className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition ${
-                    layers[key]
-                      ? activeCls
-                      : 'border-slate-800 bg-transparent text-slate-500 hover:text-slate-300'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Aktif Strateji Kurulum Özeti Şeridi */}
-          {decision && (
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/70 bg-[#080d17] px-3.5 py-2 text-xs">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className={`rounded border px-2 py-0.5 text-[11px] font-semibold ${setupBadge}`}>
-                  {decision.setup === 'NONE'
-                    ? decision.stage_code === 'WAIT_ZONE'
-                      ? 'RETEST BEKLENİYOR'
-                      : decision.stage_code
-                    : `${decision.setup} KURULUMU HAZIR`}
-                </span>
-                <span className="font-medium text-slate-200">{decision.strategy_name}</span>
-                <span className="text-slate-400 text-[11px]">— {decision.reason}</span>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-3 font-num text-[11px]">
-                {decision.zone_bottom != null && decision.zone_top != null && (
-                  <span className="text-amber-300">
-                    POI: {decision.zone_bottom.toFixed(digits)}–{decision.zone_top.toFixed(digits)}
+          }
+          subHeader={
+            decision ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/70 bg-[#080d17] px-3.5 py-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={`rounded border px-2 py-0.5 text-[11px] font-semibold ${setupBadge}`}>
+                    {decision.setup === 'NONE'
+                      ? decision.stage_code === 'WAIT_ZONE'
+                        ? 'RETEST BEKLENİYOR'
+                        : decision.stage_code
+                      : `${decision.setup} KURULUMU HAZIR`}
                   </span>
-                )}
-                {decision.stop_loss != null && (
-                  <span className="text-rose-400">SL: {decision.stop_loss.toFixed(digits)}</span>
-                )}
-                {decision.take_profit_1 != null && (
-                  <span className="text-emerald-400">TP1: {decision.take_profit_1.toFixed(digits)}</span>
-                )}
-              </div>
-            </div>
-          )}
+                  <span className="font-medium text-slate-200">{decision.strategy_name}</span>
+                  <span className="text-slate-400 text-[11px]">— {decision.reason}</span>
+                </div>
 
-          {/* Lightweight Charts Tuvali */}
-          <div className="relative flex-1 min-h-[460px]">
-            <ChartCanvas
-              chartKey={`${symbol}-${timeframe}`}
-              bars={data?.bars || []}
-              overlays={data?.overlays}
-              layers={layers}
-              liveTick={activeTick}
-              digits={digits}
-              timezone={timezone}
-              sourceLabel={data?.market_context?.data_health?.price_basis || data?.source}
-              onBarRollover={() => loadView(true, true)}
-              setupHighlight={
-                decision
-                  ? {
-                      direction: decision.setup,
-                      stageCode: decision.stage_code,
-                      zoneTop: decision.zone_top,
-                      zoneBottom: decision.zone_bottom,
-                      entry: decision.entry_price,
-                      sl: decision.stop_loss,
-                      tp1: decision.take_profit_1,
-                      label: decision.strategy_name,
-                    }
-                  : null
-              }
-              openPositions={data?.open_positions || []}
-              height={480}
-            />
-          </div>
-        </div>
+                <div className="flex flex-wrap items-center gap-3 font-num text-[11px]">
+                  {decision.zone_bottom != null && decision.zone_top != null && (
+                    <span className="text-amber-300">
+                      POI: {decision.zone_bottom.toFixed(digits)}–{decision.zone_top.toFixed(digits)}
+                    </span>
+                  )}
+                  {decision.stop_loss != null && (
+                    <span className="text-rose-400">SL: {decision.stop_loss.toFixed(digits)}</span>
+                  )}
+                  {decision.take_profit_1 != null && (
+                    <span className="text-emerald-400">TP1: {decision.take_profit_1.toFixed(digits)}</span>
+                  )}
+                </div>
+              </div>
+            ) : undefined
+          }
+        />
 
         {/* Sağ Panel: Canlı Strateji Takibi */}
         <div className="lg:col-span-4 xl:col-span-3 flex flex-col gap-3">

@@ -141,7 +141,7 @@ class StrategyDecision(BaseModel):
     zone_bottom: float | None = None
     score_breakdown: dict[str, int] = Field(default_factory=dict)
     checklist: list[dict[str, Any]] = Field(default_factory=list)
-    overlays: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
+    overlays: dict[str, Any] = Field(default_factory=dict)
 
 
 class DecisionTrace(BaseModel):
@@ -255,19 +255,51 @@ class GlobalSettings(BaseModel):
     shields: ShieldConfig = Field(default_factory=ShieldConfig)
 
 
+class StrategyRiskConfig(BaseModel):
+    """Stratejiye özel SL / TP politikası (varsayılan: yapısal SL + global/özel R:R TP)."""
+
+    sl_mode: Literal["strategy", "atr", "pips", "pct"] = "strategy"
+    sl_value: float | None = Field(default=None, gt=0)
+    tp_mode: Literal["rr", "atr", "pips", "pct"] = "rr"
+    tp_value: float | None = Field(default=None, gt=0)
+
+    def describe(self, fallback_tp_r: float = 2.0) -> str:
+        if self.sl_mode == "strategy":
+            sl_txt = "Yapısal"
+        elif self.sl_mode == "atr":
+            sl_txt = f"{self.sl_value or 1.5:g} ATR"
+        elif self.sl_mode == "pips":
+            sl_txt = f"{self.sl_value or 20:g}p"
+        else:
+            sl_txt = f"%{self.sl_value or 0.5:g}"
+
+        if self.tp_mode == "rr":
+            tp_txt = f"{self.tp_value or fallback_tp_r:g}R"
+        elif self.tp_mode == "atr":
+            tp_txt = f"{self.tp_value or 3.0:g} ATR"
+        elif self.tp_mode == "pips":
+            tp_txt = f"{self.tp_value or 40:g}p"
+        else:
+            tp_txt = f"%{self.tp_value or 1.0:g}"
+        return f"{sl_txt} / {tp_txt}"
+
+
 class StrategySettingUpdate(BaseModel):
     enabled: bool | None = None
     autopilot_enabled: bool | None = None
     default_timeframe: str | None = None
     params: dict[str, Any] | None = None
+    risk_config: StrategyRiskConfig | None = None
 
 
 class BacktestRequest(BaseModel):
-    symbol: str
+    symbol: str = "XAUUSD"
+    symbols: list[str] | None = None
     timeframe: str = "1h"
     timeframe_mode: Literal["strategy_default", "fixed"] = "fixed"
     strategy_ids: list[str]
     strategy_params: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    strategy_risk: dict[str, StrategyRiskConfig] = Field(default_factory=dict)
     source: Literal["archive", "auto", "biquote", "yahoo", "csv"] = "archive"
     csv_name: str | None = None
     years: float = Field(default=4.0, ge=0.05, le=10.0)

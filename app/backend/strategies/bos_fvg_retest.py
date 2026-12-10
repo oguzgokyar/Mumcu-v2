@@ -8,11 +8,19 @@ Akış (sıfır look-ahead):
 
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 from app.backend.common.types import Direction, StrategyDecision
 from app.backend.engine.smc_causal import compute_smc_overlays
-from app.backend.strategies.base import BaseStrategy, StrategyContext
+from app.backend.strategies.base import (
+    BaseStrategy,
+    StrategyContext,
+    empty_overlays,
+    make_layer_meta,
+    tag_overlay_item,
+)
 
 
 class BosFvgParams(BaseModel):
@@ -36,8 +44,7 @@ class BosFvgRetestStrategy(BaseStrategy):
     params_model = BosFvgParams
 
     def evaluate(self, ctx: StrategyContext) -> StrategyDecision:
-        p = self.parse_params(ctx.params)
-        assert isinstance(p, BosFvgParams)
+        p: BosFvgParams = self.parse_params(ctx.params)  # type: ignore[assignment]
         bars = ctx.bars
         n = len(bars)
 
@@ -217,3 +224,83 @@ class BosFvgRetestStrategy(BaseStrategy):
             checklist=checklist,
             overlays=overlays,
         )
+
+    def build_overlays(self, ctx: StrategyContext, decision: StrategyDecision) -> dict[str, Any]:
+        """Yalnızca BOS/CHoCH + FVG (+ opsiyonel Swings); OB ve Likidite çizilmez."""
+        p: BosFvgParams = self.parse_params(ctx.params)  # type: ignore[assignment]
+        out = empty_overlays(self.id)
+        bars = ctx.bars
+        n = len(bars)
+
+        if n >= max(40, p.swing_length * 2 + 10):
+            cache_key = (p.swing_length, False)
+            bundle = ctx.smc_cache.get(cache_key)
+            if bundle is None:
+                bundle = compute_smc_overlays(bars, swing_length=p.swing_length)
+                ctx.smc_cache[cache_key] = bundle
+
+            atr_list = bundle["atr"]
+            atr_now = float(atr_list[-1]) if atr_list else 0.0
+            all_bos = bundle.get("all_bos_choch") or []
+            all_fvgs = bundle.get("all_fvgs") or []
+            raw_ov = bundle.get("overlays") or {}
+
+            recent_bos = [b for b in all_bos if (n - 1 - b["broken_index"]) <= p.bos_lookback_bars]
+            latest_bos = recent_bos[-1] if recent_bos else None
+
+            bos_items: list[dict[str, Any]] = []
+            for b in all_bos[-4:]:
+                is_primary = latest_bos is not None and b is latest_bos
+                bos_items.append(
+                    tag_overlay_item(
+                        b,
+                        role="primary" if is_primary else "context",
+                        line_style="solid" if is_primary else "dashed",
+                        line_width=1.8 if is_primary else 1.0,
+                    )
+                )
+            out["bos_choch"] = bos_items
+
+            target_fvg = None
+            fresh_fvgs = [
+                f
+                for f in all_fvgs
+                if not f["mitigated"]
+                and (n - 1 - f["index"]) <= p.bos_lookback_bars + 20
+                and (atr_now <= 0 or (f["top"] - f["bottom"]) >= p.fvg_min_gap_atr * atr_now)
+            ]
+            if latest_bos is not None:
+                bias_str = latest_bos["direction"]
+                aligned = [
+                    f
+                    for f in fresh_fvgs
+                    if f["direction"] == bias_str and (n - 1 - f["index"]) <= p.bos_lookback_bars + 10
+                ]
+                if aligned:
+                    target_fvg = aligned[-1]
+
+            fvg_items: list[dict[str, Any]] = []
+            selected_pool = fresh_fvgs[-4:]
+            if target_fvg is not None and target_fvg not in selected_pool:
+                selected_pool.append(target_fvg)
+            for f in selected_pool:
+                is_primary = target_fvg is not None and f is target_fvg
+                fvg_items.append(
+                    tag_overlay_item(
+                        f,
+                        role="primary" if is_primary else "context",
+                        label=f"{f['label']} (Hedef)" if is_primary else f["label"],
+                        line_style="solid" if is_primary else "dashed",
+                        line_width=1.6 if is_primary else 1.0,
+                    )
+                )
+            out["fvgs"] = fvg_items
+            out["swings"] = list(raw_ov.get("swings") or [])[-24:]
+            out["suppress_setup_zone_box"] = target_fvg is not None
+
+        out["layers_meta"] = [
+            make_layer_meta("bos", "BOS/CHoCH", default_visible=True, color="emerald", count=len(out["bos_choch"])),
+            make_layer_meta("fvg", "Aktif FVG", default_visible=True, color="purple", count=len(out["fvgs"])),
+            make_layer_meta("swings", f"Swing ({p.swing_length})", default_visible=False, color="rose", count=len(out["swings"])),
+        ]
+        return out
