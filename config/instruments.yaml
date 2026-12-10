@@ -1,0 +1,181 @@
+# SMC Studio Enstrüman Kataloğu
+# Yeni parite veya hisse eklemek için bu dosyayı düzenleyebilir veya arayüzden doğrudan ekleyebilirsiniz.
+
+default_watchlist:
+  - XAUUSD
+  - EURUSD
+  - AAPL
+  - NVDA
+  - THYAO.IS
+
+instruments:
+  XAUUSD:
+    name: "Altın / ABD Doları"
+    asset_class: commodity
+    provider: biquote
+    pip_size: 0.1
+    contract_size: 100.0
+    digits: 2
+    default_lot: 0.50
+    min_lot: 0.01
+    fixed_sl_distance: 6.0
+    signal_ttl_min: 15
+    currencies: ["XAU", "USD"]
+
+  EURUSD:
+    name: "Euro / ABD Doları"
+    asset_class: forex
+    provider: biquote
+    pip_size: 0.0001
+    contract_size: 100000.0
+    digits: 5
+    default_lot: 1.0
+    min_lot: 0.01
+    fixed_sl_distance: 0.0020
+    signal_ttl_min: 60
+    currencies: ["EUR", "USD"]
+
+  GBPUSD:
+    name: "İngiliz Sterlini / ABD Doları"
+    asset_class: forex
+    provider: biquote
+    pip_size: 0.0001
+    contract_size: 100000.0
+    digits: 5
+    default_lot: 1.0
+    min_lot: 0.01
+    fixed_sl_distance: 0.0020
+    signal_ttl_min: 60
+    currencies: ["GBP", "USD"]
+
+  USDJPY:
+    name: "ABD Doları / Japon Yeni"
+    asset_class: forex
+    provider: biquote
+    pip_size: 0.01
+    contract_size: 100000.0
+    digits: 3
+    default_lot: 1.0
+    min_lot: 0.01
+    fixed_sl_distance: 0.35
+    signal_ttl_min: 90
+    quote_is_jpy: true
+    currencies: ["USD", "JPY"]
+
+  XAGUSD:
+    name: "Gümüş / ABD Doları"
+    asset_class: commodity
+    provider: biquote
+    pip_size: 0.01
+    contract_size: 5000.0
+    digits: 3
+    default_lot: 0.10
+    min_lot: 0.01
+    fixed_sl_distance: 0.35
+    signal_ttl_min: 30
+    currencies: ["XAG", "USD"]
+
+  NAS100:
+    name: "Nasdaq 100 Endeksi"
+    asset_class: index
+    provider: biquote
+    alias: USTEC
+    pip_size: 1.0
+    contract_size: 1.0
+    digits: 1
+    default_lot: 1.0
+    min_lot: 0.1
+    fixed_sl_distance: 50.0
+    signal_ttl_min: 15
+    currencies: ["USD"]
+
+  DXY:
+    name: "ABD Dolar Endeksi (SMT Referansı)"
+    asset_class: index
+    provider: biquote
+    pip_size: 0.01
+    contract_size: 1.0
+    digits: 3
+    default_lot: 1.0
+    min_lot: 0.1
+    fixed_sl_distance: 0.5
+    signal_ttl_min: 60
+    currencies: ["USD"]
+
+  AAPL:
+    name: "Apple Inc."
+    asset_class: stock
+    provider: yahoo
+    pip_size: 0.01
+    contract_size: 1.0
+    digits: 2
+    default_lot: 10.0
+    min_lot: 1.0
+    fixed_sl_distance: 3.0
+    signal_ttl_min: 60
+    currencies: ["USD"]
+
+  NVDA:
+    name: "NVIDIA Corp."
+    asset_class: stock
+    provider: yahoo
+    pip_size: 0.01
+    contract_size: 1.0
+    digits: 2
+    default_lot: 10.0
+    min_lot: 1.0
+    fixed_sl_distance: 4.0
+    signal_ttl_min: 60
+    currencies: ["USD"]
+
+  MSFT:
+    name: "Microsoft Corp."
+    asset_class: stock
+    provider: yahoo
+    pip_size: 0.01
+    contract_size: 1.0
+    digits: 2
+    default_lot: 10.0
+    min_lot: 1.0
+    fixed_sl_distance: 5.0
+    signal_ttl_min: 60
+    currencies: ["USD"]
+
+  TSLA:
+    name: "Tesla Inc."
+    asset_class: stock
+    provider: yahoo
+    pip_size: 0.01
+    contract_size: 1.0
+    digits: 2
+    default_lot: 10.0
+    min_lot: 1.0
+    fixed_sl_distance: 6.0
+    signal_ttl_min: 60
+    currencies: ["USD"]
+
+  THYAO.IS:
+    name: "Türk Hava Yolları (BIST)"
+    asset_class: stock
+    provider: yahoo
+    pip_size: 0.05
+    contract_size: 1.0
+    digits: 2
+    default_lot: 100.0
+    min_lot: 1.0
+    fixed_sl_distance: 5.0
+    signal_ttl_min: 60
+    currencies: ["TRY"]
+
+  ASELS.IS:
+    name: "Aselsan (BIST)"
+    asset_class: stock
+    provider: yahoo
+    pip_size: 0.05
+    contract_size: 1.0
+    digits: 2
+    default_lot: 100.0
+    min_lot: 1.0
+    fixed_sl_distance: 2.0
+    signal_ttl_min: 60
+    currencies: ["TRY"]

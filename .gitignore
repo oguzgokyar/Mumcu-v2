@@ -4,3 +4,11 @@ smartmoneyconcepts.egg-info
 .DS_Store
 __pycache__
 .venv
+.pytest_cache
+data/
+app/frontend/node_modules/
+app/frontend/dist/
+*.tsbuildinfo
+.env
+.env.*
+*.log

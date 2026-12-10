@@ -1,0 +1,228 @@
+import type {
+  AuditEvent,
+  BacktestRunResult,
+  BarData,
+  GlobalSettings,
+  HistoricalArchiveStatus,
+  InstrumentItem,
+  LiveViewResponse,
+  NewsCalendarStatus,
+  OperationsSummary,
+  ScannerSnapshot,
+  ShieldConfig,
+  SignalItem,
+  SmcOverlays,
+  StrategyMeta,
+  TradeItem,
+} from '../types';
+
+const BASE = '/api/v1';
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init,
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const err = await res.json();
+      msg = err.detail || err.message || msg;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  health: () => request<{ status: string; feed: { biquote_ws_connected: boolean; fresh_ticks: number } }>('/health'),
+
+  getWatchlist: () => request<{ symbols: string[]; items: InstrumentItem[] }>('/watchlist'),
+  getCatalog: () => request<{ instruments: InstrumentItem[] }>('/instruments/catalog'),
+  addWatchlist: (symbol: string) =>
+    request<{ symbols: string[]; added: string }>('/watchlist/add', {
+      method: 'POST',
+      body: JSON.stringify({ symbol }),
+    }),
+  removeWatchlist: (symbol: string) =>
+    request<{ symbols: string[]; removed: string }>(`/watchlist/${encodeURIComponent(symbol)}`, {
+      method: 'DELETE',
+    }),
+
+  getLiveView: (
+    params: { symbol: string; timeframe: string; strategy_id?: string; limit?: number; fresh?: boolean },
+    signal?: AbortSignal
+  ) => {
+    const q = new URLSearchParams({
+      symbol: params.symbol,
+      timeframe: params.timeframe,
+      limit: String(params.limit ?? 240),
+    });
+    if (params.strategy_id) q.set('strategy_id', params.strategy_id);
+    if (params.fresh) q.set('fresh', 'true');
+    return request<LiveViewResponse>(`/market/live-view?${q.toString()}`, { signal });
+  },
+
+  getStrategies: (includeDisabled = true) =>
+    request<{ strategies: StrategyMeta[]; global_settings?: GlobalSettings }>(
+      `/strategies?include_disabled=${includeDisabled}`
+    ),
+  getStrategyTemplates: () =>
+    request<{ templates: Array<{ id: string; name: string; description: string; code: string }> }>(
+      '/strategies/templates'
+    ),
+  getStrategySource: (strategyId: string) =>
+    request<{ strategy_id: string; file_name: string; is_builtin: boolean; code: string }>(
+      `/strategies/${encodeURIComponent(strategyId)}/source`
+    ),
+  validateCustomStrategy: (code: string, overwrite_id?: string | null) =>
+    request<{
+      ok: boolean;
+      metadata: StrategyMeta;
+      dry_run: { stage_code: string; setup: string; score: number; reason: string };
+    }>('/strategies/validate', {
+      method: 'POST',
+      body: JSON.stringify({ code, overwrite_id: overwrite_id || undefined }),
+    }),
+  saveCustomStrategy: (code: string, overwrite_id?: string | null) =>
+    request<{ ok: boolean; strategy_id: string; file_name: string; strategy: StrategyMeta; strategies: StrategyMeta[] }>(
+      '/strategies/custom',
+      {
+        method: 'POST',
+        body: JSON.stringify({ code, overwrite_id: overwrite_id || undefined }),
+      }
+    ),
+  deleteCustomStrategy: (strategyId: string) =>
+    request<{ ok: boolean; deleted: string; strategies: StrategyMeta[] }>(
+      `/strategies/custom/${encodeURIComponent(strategyId)}`,
+      { method: 'DELETE' }
+    ),
+  updateStrategySettings: (
+    strategyId: string,
+    payload: {
+      enabled?: boolean;
+      autopilot_enabled?: boolean;
+      default_timeframe?: string;
+      params?: Record<string, unknown>;
+    }
+  ) =>
+    request<{ strategy: StrategyMeta }>(`/strategies/${encodeURIComponent(strategyId)}/settings`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  resetStrategyDefaults: (strategyId: string) =>
+    request<{ strategy: StrategyMeta }>(
+      `/strategies/${encodeURIComponent(strategyId)}/reset-defaults`,
+      { method: 'POST' }
+    ),
+  reloadStrategies: () =>
+    request<{ reloaded: string[]; count: number; strategies: StrategyMeta[] }>('/strategies/reload', {
+      method: 'POST',
+    }),
+  updateStrategyParams: (strategyId: string, params: Record<string, unknown>) =>
+    request<{ strategy_id: string; params: Record<string, unknown> }>(
+      `/strategies/${encodeURIComponent(strategyId)}/params`,
+      { method: 'PUT', body: JSON.stringify(params) }
+    ),
+
+  getGlobalSettings: () =>
+    request<{ settings: GlobalSettings; summary: OperationsSummary }>('/settings/global'),
+  updateGlobalSettings: (settings: GlobalSettings) =>
+    request<{ settings: GlobalSettings; summary: OperationsSummary }>('/settings/global', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    }),
+
+  getScannerMatrix: (timeframe: string, refresh = false) =>
+    request<ScannerSnapshot>(`/scanner/matrix?timeframe=${encodeURIComponent(timeframe)}&refresh=${refresh}`),
+  scanNow: (payload: { symbols?: string[]; strategy_ids?: string[]; timeframe: string }) =>
+    request<ScannerSnapshot>('/scanner/scan', { method: 'POST', body: JSON.stringify(payload) }),
+
+  getSummary: () => request<OperationsSummary>('/autopilot/summary'),
+  toggleAutopilot: (enabled: boolean) =>
+    request<OperationsSummary>('/autopilot/toggle', { method: 'POST', body: JSON.stringify({ enabled }) }),
+  updateAutopilotConfig: (cfg: Record<string, unknown>) =>
+    request<{ summary: OperationsSummary }>('/autopilot/config', { method: 'PUT', body: JSON.stringify(cfg) }),
+  updateShields: (cfg: ShieldConfig) =>
+    request<{ shields: ShieldConfig }>('/autopilot/shields', { method: 'PUT', body: JSON.stringify(cfg) }),
+  autopilotScanNow: () => request<Record<string, unknown>>('/autopilot/scan-now', { method: 'POST' }),
+  overrideCircuit: () => request<OperationsSummary>('/autopilot/circuit-override', { method: 'POST' }),
+  resetWallet: (initial_balance?: number) =>
+    request<OperationsSummary>('/autopilot/wallet/reset', {
+      method: 'POST',
+      body: JSON.stringify({ initial_balance }),
+    }),
+  panicClose: () => request<{ ok: boolean; closed_count: number }>('/autopilot/panic-close', { method: 'POST' }),
+
+  getPositions: () => request<{ positions: TradeItem[] }>('/positions'),
+  closePosition: (tradeId: number) =>
+    request<{ ok: boolean; trade: TradeItem }>(`/positions/${tradeId}/close`, { method: 'POST' }),
+  getTrades: (status?: string) =>
+    request<{ trades: TradeItem[] }>(`/trades${status ? `?status=${status}` : ''}`),
+  getSignals: (status?: string) =>
+    request<{ signals: SignalItem[] }>(`/signals${status ? `?status=${status}` : ''}`),
+  executeSignal: (signalId: number, force = false) =>
+    request<{ ok: boolean; trade: TradeItem }>(`/signals/${signalId}/execute?force=${force}`, {
+      method: 'POST',
+    }),
+  dismissSignal: (signalId: number) =>
+    request<{ signal: SignalItem }>(`/signals/${signalId}/dismiss`, { method: 'POST' }),
+  getAudit: (limit = 60, symbol?: string) =>
+    request<{ events: AuditEvent[]; last_traces: Array<Record<string, unknown>> }>(
+      `/audit?limit=${limit}${symbol ? `&symbol=${encodeURIComponent(symbol)}` : ''}`
+    ),
+
+  listCsvFiles: () => request<{ files: Array<{ name: string; path: string }> }>('/backtest/csv-files'),
+  uploadCsv: async (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch(`${BASE}/backtest/upload-csv`, { method: 'POST', body: fd });
+    if (!res.ok) throw new Error('CSV yüklenemedi');
+    return (await res.json()) as { ok: boolean; name: string; size: number };
+  },
+  runBacktest: (payload: Record<string, unknown>) =>
+    request<BacktestRunResult>('/backtest/run', { method: 'POST', body: JSON.stringify(payload) }),
+  listBacktestRuns: () =>
+    request<{
+      runs: Array<{
+        id: string;
+        created_at: string;
+        symbol: string;
+        timeframe: string;
+        source: string;
+        strategies: string[];
+      }>;
+    }>('/backtest/runs'),
+  getBacktestRun: (runId: string) => request<BacktestRunResult>(`/backtest/runs/${encodeURIComponent(runId)}`),
+
+  getHistoricalStatus: (symbol?: string) =>
+    request<{ items: HistoricalArchiveStatus[] }>(
+      `/historical/status${symbol ? `?symbol=${encodeURIComponent(symbol)}` : ''}`
+    ),
+  syncHistorical: (symbol: string, years = 4, force = false) =>
+    request<{ status: HistoricalArchiveStatus }>('/historical/sync', {
+      method: 'POST',
+      body: JSON.stringify({ symbol, years, force }),
+    }),
+  getBacktestBarsWindow: (
+    symbol: string,
+    timeframe: string,
+    centerTime: number,
+    candleAlign?: string
+  ) => {
+    const q = new URLSearchParams({
+      symbol,
+      timeframe,
+      center_time: String(centerTime),
+    });
+    if (candleAlign) q.set('candle_align', candleAlign);
+    return request<{ symbol: string; timeframe: string; bars: BarData[]; overlays: SmcOverlays }>(
+      `/backtest/bars-window?${q.toString()}`
+    );
+  },
+  getNewsStatus: () => request<{ status: NewsCalendarStatus }>('/historical/news-status'),
+  syncHistoricalNews: (years = 4) =>
+    request<{ status: NewsCalendarStatus }>(`/historical/sync-news?years=${years}`, { method: 'POST' }),
+};
