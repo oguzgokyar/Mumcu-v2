@@ -13,7 +13,7 @@ from app.backend.common.types import OHLCVBar, Tick
 from app.backend.providers.base import MarketDataProvider
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-SAMPLE_DATA_DIR = PROJECT_ROOT / "tests" / "test_data" / "EURUSD"
+SAMPLE_DATA_DIR = PROJECT_ROOT / "tests" / "fixtures"
 UPLOADS_DIR = PROJECT_ROOT / "data" / "uploads"
 
 
