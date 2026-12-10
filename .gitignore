@@ -1,13 +1,12 @@
 build
-dist
 smartmoneyconcepts.egg-info
 .DS_Store
 __pycache__
 .venv
 .pytest_cache
-data/
 app/frontend/node_modules/
-app/frontend/dist/
+*.db-wal
+*.db-shm
 *.tsbuildinfo
 .env
 .env.*
