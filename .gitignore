@@ -4,9 +4,15 @@ __pycache__
 .venv
 .pytest_cache
 app/frontend/node_modules/
+app/frontend/dist/
+data/smc_studio.db
+data/backups/
+data/uploads/
+data/custom_strategies/
 *.db-wal
 *.db-shm
 *.tsbuildinfo
 .env
 .env.*
+!.env.example
 *.log

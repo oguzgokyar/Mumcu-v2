@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
+import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.backend.api.routes import router as api_router
@@ -59,20 +61,59 @@ def create_app(
 
     app = FastAPI(
         title="SMC Studio API",
-        version="1.0.0",
+        version="2.0.0",
         description="Modüler Çoklu Strateji SMC Canlı Takip, Tarayıcı, Paper Otopilot ve Backtest Platformu",
         lifespan=lifespan,
     )
     app.state.ctx = ctx
 
+    # Opsiyonel uygulama içi Basic Auth (SMC_AUTH_USER & SMC_AUTH_PASSWORD tanımlıysa aktif)
+    auth_user = (os.getenv("SMC_AUTH_USER") or "").strip()
+    auth_pass = (os.getenv("SMC_AUTH_PASSWORD") or "").strip()
+    auth_enabled = bool(auth_user and auth_pass)
+
+    def _is_basic_authorized(auth_header: str | None) -> bool:
+        if not auth_enabled:
+            return True
+        if not auth_header or not auth_header.startswith("Basic "):
+            return False
+        try:
+            decoded = base64.b64decode(auth_header.split(" ", 1)[1].strip()).decode("utf-8")
+            u, p = decoded.split(":", 1)
+        except Exception:
+            return False
+        return secrets.compare_digest(u, auth_user) and secrets.compare_digest(p, auth_pass)
+
+    if auth_enabled:
+        @app.middleware("http")
+        async def basic_auth_middleware(request: Request, call_next):
+            # Healthcheck (Coolify/Docker) ve CORS preflight her zaman açık
+            if request.url.path == "/api/v1/health" or request.method == "OPTIONS":
+                return await call_next(request)
+            if not _is_basic_authorized(request.headers.get("authorization")):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Kimlik doğrulama gerekli"},
+                    headers={"WWW-Authenticate": 'Basic realm="SMC Studio"'},
+                )
+            return await call_next(request)
+
+    cors_origins = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+    ]
+    extra_origins = (os.getenv("SMC_CORS_ORIGINS") or "").strip()
+    if extra_origins:
+        for item in extra_origins.split(","):
+            origin = item.strip().rstrip("/")
+            if origin and origin not in cors_origins:
+                cors_origins.append(origin)
+
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://localhost:5173",
-            "http://127.0.0.1:5173",
-            "http://localhost:8000",
-            "http://127.0.0.1:8000",
-        ],
+        allow_origins=cors_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -82,6 +123,9 @@ def create_app(
 
     @app.websocket("/ws")
     async def websocket_endpoint(ws: WebSocket) -> None:
+        if auth_enabled and not _is_basic_authorized(ws.headers.get("authorization")):
+            await ws.close(code=1008)
+            return
         await ctx.ws_hub.connect(ws)
         try:
             # İlk bağlantıda mevcut özet ve taze tick'leri gönder

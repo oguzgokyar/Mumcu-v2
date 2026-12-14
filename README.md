@@ -64,3 +64,7 @@ Arayüz `http://127.0.0.1:8000` adresinde açılır.
 $env:PYTHONPATH='.'
 .\.venv\Scripts\python.exe -m pytest tests/app -q
 ```
+
+## Ubuntu VPS & Coolify Dağıtımı
+
+Docker / Coolify kurulumu, kalıcı depolama (`/app/data`), Basic Auth güvenliği ve Ayarlar sayfasından GitHub sürüm kontrollü tek tık güncelleme adımları için [DEPLOY_COOLIFY.md](DEPLOY_COOLIFY.md) rehberine bakın.

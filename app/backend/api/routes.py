@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
 from app.backend.api.state import AppContext
 from app.backend.common.instruments import (
@@ -986,3 +988,85 @@ async def backtest_bars_window(
         "bars": [b.to_chart_dict() for b in bars],
         "overlays": overlays,
     }
+
+
+# ---------- Sistem, Sürüm Kontrolü, Coolify Güncelleme & Yedekleme ----------
+
+
+@router.get("/system/info")
+async def system_info(request: Request) -> dict[str, Any]:
+    ctx = _ctx(request)
+    info = ctx.updater.get_system_info()
+    info["feed"] = ctx.router.status()
+    info["ws_clients"] = ctx.ws_hub.client_count
+    info["strategies_count"] = len(ctx.registry.ids())
+    info["watchlist_count"] = len(ctx.db.get_watchlist())
+    return info
+
+
+@router.get("/system/updates/check")
+async def system_check_updates(
+    request: Request,
+    force: bool = Query(default=False),
+) -> dict[str, Any]:
+    ctx = _ctx(request)
+    return await ctx.updater.check_github_updates(force=force)
+
+
+@router.post("/system/updates/deploy")
+async def system_trigger_deploy(request: Request) -> dict[str, Any]:
+    ctx = _ctx(request)
+    try:
+        return await ctx.updater.trigger_coolify_deploy()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.get("/system/backup/db")
+async def system_backup_db(request: Request) -> FileResponse:
+    ctx = _ctx(request)
+    tmp_path = await asyncio.to_thread(ctx.db.create_backup_file)
+    stamp = ctx.clock.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"smc_studio_backup_{stamp}.db"
+
+    def _cleanup() -> None:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
+
+    return FileResponse(
+        path=str(tmp_path),
+        media_type="application/octet-stream",
+        filename=filename,
+        background=BackgroundTask(_cleanup),
+    )
+
+
+@router.get("/system/settings/export")
+async def system_export_settings(request: Request) -> dict[str, Any]:
+    ctx = _ctx(request)
+    return ctx.db.export_settings_bundle()
+
+
+@router.post("/system/settings/import")
+async def system_import_settings(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+    ctx = _ctx(request)
+    try:
+        res = ctx.db.import_settings_bundle(payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # Global ayarlar değişmiş olabileceğinden kalkan/news_guard senkronunu tazele
+    ctx.settings.get_global_settings()
+    ctx.db.log_audit(
+        category="SYSTEM",
+        event_type="SETTINGS_IMPORTED",
+        severity="INFO",
+        summary=f"Ayarlar içe aktarıldı ({', '.join(res['updated_keys'])})",
+        details=res,
+    )
+    return res

@@ -13,6 +13,7 @@ from app.backend.engine.data_hydrator import SymbolDataHydrator
 from app.backend.engine.scanner import MultiAssetScanner
 from app.backend.engine.settings_service import StrategySettingsService
 from app.backend.engine.shields import NewsGuard
+from app.backend.engine.system_update import SystemUpdateService
 from app.backend.providers.router import MarketDataRouter
 from app.backend.storage.db import DatabaseManager
 from app.backend.strategies.registry import StrategyRegistry
@@ -32,6 +33,7 @@ class AppContext:
     autopilot: PaperAutopilotEngine
     backtest: BacktestEngine
     hydrator: SymbolDataHydrator
+    updater: SystemUpdateService
 
 
 def build_app_context(
@@ -87,6 +89,11 @@ def build_app_context(
         on_event=on_ap_event,
         auto_schedule_enabled=False,
     )
+    updater = SystemUpdateService(
+        clock=clk,
+        db=database,
+        registry=registry,
+    )
 
     return AppContext(
         clock=clk,
@@ -101,4 +108,5 @@ def build_app_context(
         autopilot=autopilot,
         backtest=backtest,
         hydrator=hydrator,
+        updater=updater,
     )

@@ -6,6 +6,7 @@ import {
   Clock,
   Radar,
   RefreshCw,
+  Settings,
   SlidersHorizontal,
   Wifi,
   WifiOff,
@@ -14,6 +15,7 @@ import { AutopilotDesk } from './pages/AutopilotDesk';
 import { BacktestStudio } from './pages/BacktestStudio';
 import { LiveCockpit } from './pages/LiveCockpit';
 import { MultiScanner } from './pages/MultiScanner';
+import { SettingsPage } from './pages/SettingsPage';
 import { StrategiesPage } from './pages/StrategiesPage';
 import { api } from './services/api';
 import { liveWs } from './services/ws';
@@ -32,7 +34,7 @@ import type {
   StrategyMeta,
 } from './types';
 
-type TabId = 'live' | 'scanner' | 'strategies' | 'autopilot' | 'backtest';
+type TabId = 'live' | 'scanner' | 'strategies' | 'autopilot' | 'backtest' | 'settings';
 
 export function App() {
   const [tab, setTab] = useState<TabId>('live');
@@ -55,6 +57,7 @@ export function App() {
   const [summary, setSummary] = useState<OperationsSummary | null>(null);
   const [scannerSnap, setScannerSnap] = useState<ScannerSnapshot | null>(null);
   const [liveTicks, setLiveTicks] = useState<Record<string, LiveTick>>({});
+  const [updateCount, setUpdateCount] = useState<number>(0);
 
   const loadWatchlist = useCallback(async () => {
     try {
@@ -103,6 +106,16 @@ export function App() {
     loadWatchlist();
     loadStrategies();
     loadSummary();
+    api
+      .checkSystemUpdates(false)
+      .then((res) => {
+        if (res.update_available) {
+          setUpdateCount(Math.max(1, res.ahead_by || 1));
+        }
+      })
+      .catch(() => {
+        // ignore silent update check failure
+      });
 
     const unsub = liveWs.subscribe((event, data) => {
       if (event === '_status') {
@@ -182,6 +195,12 @@ export function App() {
       badge: summary?.open_positions_count || undefined,
     },
     { id: 'backtest', label: 'Backtest', icon: <BarChart3 className="h-4 w-4" /> },
+    {
+      id: 'settings',
+      label: 'Ayarlar',
+      icon: <Settings className="h-4 w-4" />,
+      badge: updateCount > 0 ? updateCount : undefined,
+    },
   ];
 
   return (
@@ -371,10 +390,19 @@ export function App() {
             onStrategiesUpdated={loadStrategies}
           />
         )}
+
+        {tab === 'settings' && (
+          <SettingsPage
+            onUpdateDetected={setUpdateCount}
+            onSettingsImported={async () => {
+              await Promise.all([loadWatchlist(), loadStrategies(), loadSummary()]);
+            }}
+          />
+        )}
       </main>
 
       {/* Mobil Alt Navigasyon */}
-      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-800 bg-[#070b12]/95 backdrop-blur-md grid grid-cols-5">
+      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-800 bg-[#070b12]/95 backdrop-blur-md grid grid-cols-6">
         {navItems.map((item) => (
           <button
             key={item.id}

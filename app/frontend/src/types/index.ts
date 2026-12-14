@@ -637,3 +637,99 @@ export interface BacktestRunResult {
     killzone_only: boolean;
   };
 }
+
+export interface GitHubCommitSummary {
+  sha: string;
+  short_sha: string;
+  message: string;
+  author?: string | null;
+  date?: string | null;
+  url?: string | null;
+}
+
+export interface UpdateCheckResponse {
+  status: 'up_to_date' | 'update_available' | 'local_ahead' | 'unknown_local' | 'not_configured' | 'error';
+  checked_at: string;
+  cached: boolean;
+  repo?: string | null;
+  branch: string;
+  local_commit?: string | null;
+  local_short?: string | null;
+  remote_commit?: string | null;
+  remote_short?: string | null;
+  remote_message?: string | null;
+  remote_author?: string | null;
+  remote_date?: string | null;
+  remote_url?: string | null;
+  update_available: boolean;
+  ahead_by: number;
+  commits: GitHubCommitSummary[];
+  can_trigger_deploy: boolean;
+  error?: string | null;
+}
+
+export interface DeployTriggerResponse {
+  ok: boolean;
+  triggered_at: string;
+  previous_commit?: string | null;
+  previous_short?: string | null;
+  http_status: number;
+  message: string;
+}
+
+export interface SystemInfoResponse {
+  app: {
+    version: string;
+    commit?: string | null;
+    short_commit?: string | null;
+    branch: string;
+    build_time?: string | null;
+    commit_date?: string | null;
+    commit_message?: string | null;
+    runtime_env: 'docker' | 'local' | string;
+    started_at: string;
+    uptime_seconds: number;
+    python_version: string;
+    platform: string;
+  };
+  database: {
+    path: string;
+    size_bytes: number;
+    size_mb: number;
+    schema_version: number;
+    counts: Record<string, number>;
+  };
+  paths: {
+    sqlite_path: string;
+    historical_dir: string;
+    custom_strategies_dir: string;
+    backups_dir: string;
+  };
+  security: {
+    basic_auth_enabled: boolean;
+  };
+  integrations: {
+    github_repo?: string | null;
+    github_branch: string;
+    github_configured: boolean;
+    github_token_configured: boolean;
+    coolify_webhook_configured: boolean;
+    coolify_api_token_configured: boolean;
+  };
+  feed?: {
+    biquote_ws_connected?: boolean;
+    fresh_ticks?: number;
+  };
+  ws_clients?: number;
+  strategies_count?: number;
+  watchlist_count?: number;
+  last_update_check?: UpdateCheckResponse | null;
+  last_deploy_trigger?: DeployTriggerResponse | null;
+}
+
+export interface SettingsExportBundle {
+  format: string;
+  exported_at: string;
+  schema_version: number;
+  settings: Record<string, unknown>;
+}

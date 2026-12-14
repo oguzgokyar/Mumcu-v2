@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import ast
 import importlib
+import importlib.util
 import inspect
 import logging
+import os
 import pkgutil
 import re
 import sys
@@ -269,10 +271,52 @@ class CustomFvgTrendStrategy(BaseStrategy):
 
 
 class StrategyRegistry:
-    def __init__(self, strategies_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        strategies_dir: Path | None = None,
+        custom_strategies_dir: Path | None = None,
+    ) -> None:
         self.strategies_dir = strategies_dir or Path(__file__).resolve().parent
+        if custom_strategies_dir is not None:
+            self.custom_strategies_dir: Path | None = Path(custom_strategies_dir)
+        elif strategies_dir is None:
+            env_custom = (os.getenv("SMC_CUSTOM_STRATEGIES_DIR") or "").strip()
+            self.custom_strategies_dir = Path(env_custom) if env_custom else None
+        else:
+            self.custom_strategies_dir = None
         self._entries: dict[str, StrategyEntry] = {}
         self.discover()
+
+    def _register_module_strategies(
+        self,
+        module: types.ModuleType,
+        mod_name: str,
+        file_path: Path,
+        is_builtin: bool,
+        discovered: dict[str, StrategyEntry],
+    ) -> None:
+        for _, obj in inspect.getmembers(module, inspect.isclass):
+            if (
+                issubclass(obj, BaseStrategy)
+                and obj is not BaseStrategy
+                and getattr(obj, "id", "")
+                and obj.__module__ == module.__name__
+            ):
+                instance = obj()
+                existing = discovered.get(instance.id)
+                if existing is not None and existing.is_builtin and not is_builtin:
+                    logger.warning(
+                        "Özel strateji yerleşik kimliği ezemez (%s -> %s)",
+                        instance.id,
+                        file_path.name,
+                    )
+                    continue
+                discovered[instance.id] = StrategyEntry(
+                    instance=instance,
+                    module_name=mod_name,
+                    file_path=file_path,
+                    is_builtin=is_builtin,
+                )
 
     def discover(self) -> dict[str, BaseStrategy]:
         discovered: dict[str, StrategyEntry] = {}
@@ -304,20 +348,43 @@ class StrategyRegistry:
                 logger.error("Strateji modülü yüklenemedi (%s): %s", mod_name, exc)
                 continue
 
-            for _, obj in inspect.getmembers(module, inspect.isclass):
-                if (
-                    issubclass(obj, BaseStrategy)
-                    and obj is not BaseStrategy
-                    and getattr(obj, "id", "")
-                    and obj.__module__ == module.__name__
-                ):
-                    instance = obj()
-                    discovered[instance.id] = StrategyEntry(
-                        instance=instance,
-                        module_name=mod_name,
-                        file_path=file_path,
-                        is_builtin=(mod_name in _BUILTIN_MODULES),
-                    )
+            self._register_module_strategies(
+                module=module,
+                mod_name=mod_name,
+                file_path=file_path,
+                is_builtin=(mod_name in _BUILTIN_MODULES),
+                discovered=discovered,
+            )
+
+        # Kalıcı özel strateji dizini (Docker / Coolify volume desteği)
+        if (
+            self.custom_strategies_dir is not None
+            and self.custom_strategies_dir.exists()
+            and self.custom_strategies_dir.resolve() != self.strategies_dir.resolve()
+        ):
+            for file_path in sorted(self.custom_strategies_dir.glob("*.py")):
+                mod_name = file_path.stem
+                if mod_name.startswith("_") or mod_name in _SKIP_MODULES:
+                    continue
+                try:
+                    dyn_name = f"_smc_custom_{mod_name}"
+                    spec = importlib.util.spec_from_file_location(dyn_name, str(file_path))
+                    if spec is None or spec.loader is None:
+                        continue
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[dyn_name] = module
+                    spec.loader.exec_module(module)
+                except Exception as exc:
+                    logger.error("Özel strateji modülü yüklenemedi (%s): %s", file_path.name, exc)
+                    continue
+
+                self._register_module_strategies(
+                    module=module,
+                    mod_name=mod_name,
+                    file_path=file_path,
+                    is_builtin=False,
+                    discovered=discovered,
+                )
 
         self._entries = discovered
         return {k: v.instance for k, v in self._entries.items()}
@@ -459,8 +526,10 @@ class StrategyRegistry:
         if existing is not None and not existing.is_builtin:
             dest = existing.file_path
         else:
+            target_dir = self.custom_strategies_dir or self.strategies_dir
+            target_dir.mkdir(parents=True, exist_ok=True)
             slug = sid if sid.startswith("custom_") else f"custom_{sid}"
-            dest = self.strategies_dir / f"{slug}.py"
+            dest = target_dir / f"{slug}.py"
 
         tmp = dest.with_suffix(".py.tmp")
         tmp.write_text(code, encoding="utf-8")
@@ -491,6 +560,8 @@ class StrategyRegistry:
         if entry.file_path.exists():
             entry.file_path.unlink()
         sys.modules.pop(mod_full, None)
+        sys.modules.pop(f"_smc_custom_{entry.module_name}", None)
+        sys.modules.pop(f"_custom_dir_{entry.module_name}", None)
         self.discover()
         return {"ok": True, "deleted": strategy_id, "file_name": file_name}
 

@@ -3,6 +3,7 @@ import type {
   BacktestRunResult,
   BacktestTagDef,
   BarData,
+  DeployTriggerResponse,
   GlobalSettings,
   HistoricalArchiveStatus,
   InstrumentItem,
@@ -10,13 +11,16 @@ import type {
   NewsCalendarStatus,
   OperationsSummary,
   ScannerSnapshot,
+  SettingsExportBundle,
   ShieldConfig,
   SignalItem,
   SmcOverlays,
   StrategyMeta,
   StrategyRiskConfig,
+  SystemInfoResponse,
   TradeDossierResponse,
   TradeItem,
+  UpdateCheckResponse,
 } from '../types';
 
 const BASE = '/api/v1';
@@ -292,6 +296,20 @@ export const api = {
     background?: boolean;
   }) =>
     request<Record<string, unknown>>('/data/sync-missing', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Sistem, GitHub sürüm kontrolü, Coolify güncelleme & yedekleme
+  getSystemInfo: () => request<SystemInfoResponse>('/system/info'),
+  checkSystemUpdates: (force = false) =>
+    request<UpdateCheckResponse>(`/system/updates/check?force=${force ? 'true' : 'false'}`),
+  triggerSystemDeploy: () =>
+    request<DeployTriggerResponse>('/system/updates/deploy', { method: 'POST' }),
+  getDbBackupUrl: () => `${BASE}/system/backup/db`,
+  exportSystemSettings: () => request<SettingsExportBundle>('/system/settings/export'),
+  importSystemSettings: (payload: Record<string, unknown>) =>
+    request<{ ok: boolean; updated_keys: string[]; ignored_keys: string[] }>('/system/settings/import', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

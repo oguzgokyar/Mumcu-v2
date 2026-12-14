@@ -1,0 +1,34 @@
+# Git & IDE
+.git
+.gitignore
+.DS_Store
+.vscode
+.idea
+
+# Python yerel ortam & önbellek
+.venv
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+tests
+
+# Frontend yerel bağımlılık & eski derleme (Stage 1'de temiz derlenir)
+app/frontend/node_modules
+app/frontend/dist
+app/frontend/*.tsbuildinfo
+
+# Canlı / yerel değişken veri (Persistent Volume'de yaşar)
+data/smc_studio.db
+data/smc_studio.db-wal
+data/smc_studio.db-shm
+data/backups
+data/uploads
+data/custom_strategies
+
+# Ortam gizli anahtarları ve loglar
+.env
+.env.*
+!.env.example
+*.log
+start_smc_studio.ps1

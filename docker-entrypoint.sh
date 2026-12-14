@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+DATA_DIR="/app/data"
+SEED_HISTORICAL="/app/seed_data/historical"
+TARGET_HISTORICAL="${SMC_HISTORICAL_DIR:-/app/data/historical}"
+CUSTOM_STRAT_DIR="${SMC_CUSTOM_STRATEGIES_DIR:-/app/data/custom_strategies}"
+
+mkdir -p "$DATA_DIR" "$TARGET_HISTORICAL" "$DATA_DIR/uploads" "$CUSTOM_STRAT_DIR" "$DATA_DIR/backups"
+
+# Kalıcı volume içindeki tarihsel arşiv eksikse başlangıç tohumundan kopyala (mevcut dosyaları ezme)
+if [ -d "$SEED_HISTORICAL" ]; then
+    echo "[entrypoint] Tarihsel arşiv kontrol ediliyor ($TARGET_HISTORICAL)..."
+    cp -rn "$SEED_HISTORICAL"/. "$TARGET_HISTORICAL"/ 2>/dev/null || true
+fi
+
+# Eğer derleme zamanı verilmemişse açılış zamanını yedek olarak bırakma (uygulama zaten yönetir)
+echo "[entrypoint] SMC Studio başlatılıyor -> 0.0.0.0:${PORT:-8000} (tek worker)"
+exec uvicorn app.backend.main:app \
+    --host 0.0.0.0 \
+    --port "${PORT:-8000}" \
+    --workers 1 \
+    --proxy-headers \
+    --forwarded-allow-ips="*"
