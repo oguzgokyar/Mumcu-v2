@@ -181,6 +181,7 @@ class SignalRecord(BaseModel):
     expires_at: datetime | None = None
     invalidation_reason: str | None = None
     zone_key: str | None = None
+    checklist: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class TradeRecord(BaseModel):

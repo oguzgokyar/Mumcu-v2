@@ -51,7 +51,24 @@ interface Props {
   selectedTrade?: BacktestTrade | null;
   showAllTrades?: boolean;
   focusTrade?: BacktestTrade | null;
+  focusAnchorEpoch?: { start: number; end?: number } | null;
+  focusPaddingBars?: number;
   height?: number;
+}
+
+function findBarLogicalIndex(sortedTimes: number[], epochSec: number): number {
+  const n = sortedTimes.length;
+  if (n === 0) return 0;
+  if (epochSec <= sortedTimes[0]) return 0;
+  if (epochSec >= sortedTimes[n - 1]) return n - 1;
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (sortedTimes[mid] <= epochSec) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
 }
 
 export const ChartCanvas: React.FC<Props> = ({
@@ -71,6 +88,8 @@ export const ChartCanvas: React.FC<Props> = ({
   selectedTrade = null,
   showAllTrades = true,
   focusTrade = null,
+  focusAnchorEpoch = null,
+  focusPaddingBars = 28,
   height = 480,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -368,21 +387,24 @@ export const ChartCanvas: React.FC<Props> = ({
       }
     }
 
-    // Yeni grafik anahtarında autoScale + sağ tarafı gösteren rahat pencere
+    // Yeni grafik anahtarında autoScale + mantıksal mum indeksiyle (gece/hafta sonu boşluğundan etkilenmeyen) pencere
     if (lastKeyRef.current !== chartKey && sorted.length > 0) {
       lastKeyRef.current = chartKey;
       chart.priceScale('right').applyOptions({ autoScale: true });
-      if (focusTrade) {
-        const span = Math.max(barStep * 28, (focusTrade.exit_time - focusTrade.entry_time) * 1.4);
-        const mid = Math.floor((focusTrade.entry_time + focusTrade.exit_time) / 2);
-        chart.timeScale().setVisibleRange({
-          from: (mid - span) as Time,
-          to: (mid + span) as Time,
+      const anchorStart = focusAnchorEpoch?.start ?? focusTrade?.entry_time;
+      const anchorEnd = focusAnchorEpoch?.end ?? focusTrade?.exit_time ?? anchorStart;
+      if (anchorStart != null && anchorEnd != null) {
+        const i1 = findBarLogicalIndex(barTimes, anchorStart);
+        const i2 = Math.max(i1, findBarLogicalIndex(barTimes, anchorEnd));
+        const pad = Math.max(10, focusPaddingBars);
+        chart.timeScale().setVisibleLogicalRange({
+          from: Math.max(-2, i1 - pad),
+          to: i2 + pad,
         });
       } else if (sorted.length > 140) {
-        chart.timeScale().setVisibleRange({
-          from: sorted[sorted.length - 120].time as Time,
-          to: (sorted[sorted.length - 1].time + barStep * 10) as Time,
+        chart.timeScale().setVisibleLogicalRange({
+          from: sorted.length - 120,
+          to: sorted.length + 10,
         });
       } else {
         chart.timeScale().fitContent();
@@ -401,6 +423,8 @@ export const ChartCanvas: React.FC<Props> = ({
     selectedTrade,
     showAllTrades,
     focusTrade,
+    focusAnchorEpoch,
+    focusPaddingBars,
   ]);
 
   // 3. Canlı WS tick güncellemesi (mum sınırı rollover + 250ms pencere iğne koruması, zoom korunur)
@@ -469,26 +493,26 @@ export const ChartCanvas: React.FC<Props> = ({
     });
   }, [liveTick]);
 
-  // 4. Seçili backtest işlemine akıllı odaklanma (Giriş -> Çıkış tam ortada + ±28 mum bağlam)
+  // 4. Seçili işleme / sinyale mantıksal mum indeksiyle odaklanma (gece/hafta sonu boşluklarından bağımsız tam ±N mum)
   useEffect(() => {
-    if (!focusTrade || !chartRef.current || bars.length === 0) return;
-    const minT = bars[0].time;
-    const maxT = bars[bars.length - 1].time;
-    if (focusTrade.entry_time < minT || focusTrade.entry_time > maxT) return;
+    if (!chartRef.current || bars.length === 0) return;
+    const anchorStart = focusAnchorEpoch?.start ?? focusTrade?.entry_time;
+    const anchorEnd = focusAnchorEpoch?.end ?? focusTrade?.exit_time ?? anchorStart;
+    if (anchorStart == null || anchorEnd == null) return;
 
-    const step = barStepRef.current;
-    const dur = Math.max(step * 4, focusTrade.exit_time - focusTrade.entry_time);
-    const pad = Math.max(step * 24, dur * 1.3);
-    const fromT = Math.max(minT, Math.floor(focusTrade.entry_time - pad));
-    const toT = Math.min(maxT + step * 8, Math.floor(focusTrade.exit_time + pad));
-    if (toT > fromT) {
-      chartRef.current.priceScale('right').applyOptions({ autoScale: true });
-      chartRef.current.timeScale().setVisibleRange({
-        from: fromT as Time,
-        to: toT as Time,
-      });
-    }
-  }, [focusTrade, bars]);
+    const sortedTimes = Array.from(new Set(bars.map((b) => b.time))).sort((a, b) => a - b);
+    if (sortedTimes.length === 0) return;
+    if (anchorEnd < sortedTimes[0] && !focusAnchorEpoch) return;
+
+    const i1 = findBarLogicalIndex(sortedTimes, anchorStart);
+    const i2 = Math.max(i1, findBarLogicalIndex(sortedTimes, anchorEnd));
+    const pad = Math.max(10, focusPaddingBars);
+    chartRef.current.priceScale('right').applyOptions({ autoScale: true });
+    chartRef.current.timeScale().setVisibleLogicalRange({
+      from: Math.max(-2, i1 - pad),
+      to: i2 + pad,
+    });
+  }, [focusTrade, focusAnchorEpoch, focusPaddingBars, bars]);
 
   return (
     <div className="relative w-full h-full min-h-[380px]">

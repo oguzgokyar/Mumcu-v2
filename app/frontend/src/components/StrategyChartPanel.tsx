@@ -73,6 +73,8 @@ interface StrategyChartPanelProps {
   selectedTrade?: BacktestTrade | null;
   showAllTrades?: boolean;
   focusTrade?: BacktestTrade | null;
+  focusAnchorEpoch?: { start: number; end?: number } | null;
+  focusPaddingBars?: number;
   height?: number;
   headerLeft?: React.ReactNode;
   headerExtra?: React.ReactNode;
@@ -99,6 +101,8 @@ export const StrategyChartPanel: React.FC<StrategyChartPanelProps> = ({
   selectedTrade = null,
   showAllTrades = true,
   focusTrade = null,
+  focusAnchorEpoch = null,
+  focusPaddingBars,
   height = 460,
   headerLeft,
   headerExtra,
@@ -313,6 +317,8 @@ export const StrategyChartPanel: React.FC<StrategyChartPanelProps> = ({
           selectedTrade={selectedTrade}
           showAllTrades={showAllTrades}
           focusTrade={focusTrade}
+          focusAnchorEpoch={focusAnchorEpoch}
+          focusPaddingBars={focusPaddingBars}
           height={effectiveHeight}
         />
       </div>

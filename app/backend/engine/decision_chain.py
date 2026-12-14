@@ -58,6 +58,7 @@ def build_signal_from_decision(
             cap_at_next_h1_close=cap_at_next_h1_close,
         ),
         zone_key=decision.zone_key,
+        checklist=list(decision.checklist or []),
     )
 
 

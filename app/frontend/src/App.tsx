@@ -3,7 +3,10 @@ import {
   Activity,
   BarChart3,
   Bot,
+  Check,
   Clock,
+  History,
+  Link2,
   Radar,
   RefreshCw,
   Settings,
@@ -16,9 +19,21 @@ import { BacktestStudio } from './pages/BacktestStudio';
 import { LiveCockpit } from './pages/LiveCockpit';
 import { MultiScanner } from './pages/MultiScanner';
 import { SettingsPage } from './pages/SettingsPage';
+import { SignalsPage } from './pages/SignalsPage';
 import { StrategiesPage } from './pages/StrategiesPage';
 import { api } from './services/api';
 import { liveWs } from './services/ws';
+import {
+  buildAutopilotUrl,
+  buildLiveUrl,
+  buildSignalsUrl,
+  buildStrategiesUrl,
+  copyShareUrl,
+  parseLocationRoute,
+  pushUrl,
+  type AppRouteState,
+  type TabId,
+} from './utils/router';
 import {
   TIMEZONE_OPTIONS,
   loadSavedTimezone,
@@ -31,33 +46,99 @@ import type {
   LiveTick,
   OperationsSummary,
   ScannerSnapshot,
+  SignalInspectKind,
   StrategyMeta,
 } from './types';
 
-type TabId = 'live' | 'scanner' | 'strategies' | 'autopilot' | 'backtest' | 'settings';
-
 export function App() {
-  const [tab, setTab] = useState<TabId>('live');
-  const [symbol, setSymbol] = useState('XAUUSD');
-  const [timeframe, setTimeframe] = useState('15m');
+  const [initialRoute] = useState<AppRouteState>(() => parseLocationRoute());
+  const [route, setRoute] = useState<AppRouteState>(initialRoute);
+
+  const [tab, setTab] = useState<TabId>(initialRoute.tab);
+  const [symbol, setSymbol] = useState(initialRoute.symbol || 'XAUUSD');
+  const [timeframe, setTimeframe] = useState(initialRoute.timeframe || '15m');
+  const [strategyId, setStrategyId] = useState(initialRoute.strategyId || 'bos_fvg_retest');
   const [timezone, setTimezone] = useState<ChartTimezoneId>(() => loadSavedTimezone());
 
   const handleTimezoneChange = (next: ChartTimezoneId) => {
     setTimezone(next);
     saveTimezone(next);
   };
-  const [strategyId, setStrategyId] = useState('bos_fvg_retest');
 
   const [wsConnected, setWsConnected] = useState(false);
   const [watchlist, setWatchlist] = useState<InstrumentItem[]>([]);
   const [strategies, setStrategies] = useState<StrategyMeta[]>([]);
   const [globalSettings, setGlobalSettings] = useState<GlobalSettings | null>(null);
-  const [strategiesSubTab, setStrategiesSubTab] = useState<'catalog' | 'global'>('catalog');
-  const [tfInitialized, setTfInitialized] = useState(false);
+  const [strategiesSubTab, setStrategiesSubTab] = useState<'catalog' | 'global'>(
+    initialRoute.strategiesSubTab || 'catalog'
+  );
+  const [autopilotSubTab, setAutopilotSubTab] = useState<'closed' | 'events'>(
+    initialRoute.autopilotSubTab || 'closed'
+  );
+  const [tfInitialized, setTfInitialized] = useState(Boolean(initialRoute.timeframe));
   const [summary, setSummary] = useState<OperationsSummary | null>(null);
   const [scannerSnap, setScannerSnap] = useState<ScannerSnapshot | null>(null);
   const [liveTicks, setLiveTicks] = useState<Record<string, LiveTick>>({});
   const [updateCount, setUpdateCount] = useState<number>(0);
+  const [copiedHeaderLink, setCopiedHeaderLink] = useState(false);
+
+  // Tarayıcı Geri / İleri (popstate) senkronizasyonu
+  useEffect(() => {
+    const onPopState = () => {
+      const parsed = parseLocationRoute();
+      setRoute(parsed);
+      setTab(parsed.tab);
+      if (parsed.tab === 'live') {
+        if (parsed.symbol) setSymbol(parsed.symbol);
+        if (parsed.timeframe) setTimeframe(parsed.timeframe);
+        if (parsed.strategyId) setStrategyId(parsed.strategyId);
+      } else if (parsed.tab === 'strategies' && parsed.strategiesSubTab) {
+        setStrategiesSubTab(parsed.strategiesSubTab);
+      } else if (parsed.tab === 'autopilot' && parsed.autopilotSubTab) {
+        setAutopilotSubTab(parsed.autopilotSubTab);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigateTab = useCallback(
+    (nextTab: TabId) => {
+      setTab(nextTab);
+      let url = '/';
+      if (nextTab === 'live') {
+        url = buildLiveUrl(symbol, timeframe, strategyId);
+      } else if (nextTab === 'signals') {
+        url = buildSignalsUrl(route.signalKind, route.signalRef);
+      } else if (nextTab === 'scanner') {
+        url = '/scanner';
+      } else if (nextTab === 'strategies') {
+        url = buildStrategiesUrl(strategiesSubTab, route.selectedCatalogStrategyId);
+      } else if (nextTab === 'autopilot') {
+        url = buildAutopilotUrl(autopilotSubTab);
+      } else if (nextTab === 'backtest') {
+        url =
+          route.tab === 'backtest' && window.location.pathname.startsWith('/backtest')
+            ? `${window.location.pathname}${window.location.search}`
+            : '/backtest';
+      } else if (nextTab === 'settings') {
+        url = '/settings';
+      }
+      pushUrl(url);
+      setRoute(parseLocationRoute(url.split('?')[0], url.includes('?') ? `?${url.split('?')[1]}` : ''));
+    },
+    [
+      symbol,
+      timeframe,
+      strategyId,
+      route.signalKind,
+      route.signalRef,
+      route.selectedCatalogStrategyId,
+      route.tab,
+      strategiesSubTab,
+      autopilotSubTab,
+    ]
+  );
 
   const loadWatchlist = useCallback(async () => {
     try {
@@ -146,36 +227,111 @@ export function App() {
     };
   }, [loadWatchlist, loadStrategies, loadSummary]);
 
+  // Canlı Takip URL senkronizasyonu
+  useEffect(() => {
+    if (tab === 'live') {
+      pushUrl(buildLiveUrl(symbol, timeframe, strategyId), true);
+    }
+  }, [tab, symbol, timeframe, strategyId]);
+
+  const handleSelectSymbol = useCallback(
+    (sym: string) => {
+      setSymbol(sym);
+      if (tab === 'live') {
+        pushUrl(buildLiveUrl(sym, timeframe, strategyId));
+      }
+    },
+    [tab, timeframe, strategyId]
+  );
+
+  const handleSelectTimeframe = useCallback(
+    (tf: string) => {
+      setTimeframe(tf);
+      if (tab === 'live') {
+        pushUrl(buildLiveUrl(symbol, tf, strategyId));
+      }
+    },
+    [tab, symbol, strategyId]
+  );
+
   const handleSelectStrategy = useCallback(
     (sid: string) => {
       setStrategyId(sid);
       const found = strategies.find((s) => s.id === sid);
-      const recTf = found?.default_timeframe || found?.recommended_timeframe;
+      const recTf = found?.default_timeframe || found?.recommended_timeframe || timeframe;
       if (recTf) {
         setTimeframe(recTf);
       }
+      if (tab === 'live') {
+        pushUrl(buildLiveUrl(symbol, recTf, sid));
+      }
     },
-    [strategies]
+    [strategies, tab, symbol, timeframe]
   );
 
-  const openStrategiesTab = (sub: 'catalog' | 'global' = 'catalog') => {
+  const openStrategiesTab = useCallback((sub: 'catalog' | 'global' = 'catalog') => {
     setStrategiesSubTab(sub);
     setTab('strategies');
+    const url = buildStrategiesUrl(sub);
+    pushUrl(url);
+    setRoute({ tab: 'strategies', strategiesSubTab: sub });
+  }, []);
+
+  const openInLive = useCallback(
+    (sym: string, sid: string, tf?: string) => {
+      const found = strategies.find((s) => s.id === sid);
+      const nextTf = tf || found?.default_timeframe || found?.recommended_timeframe || timeframe;
+      setSymbol(sym);
+      setStrategyId(sid);
+      setTimeframe(nextTf);
+      setTab('live');
+      const url = buildLiveUrl(sym, nextTf, sid);
+      pushUrl(url);
+      setRoute({ tab: 'live', symbol: sym, timeframe: nextTf, strategyId: sid });
+    },
+    [strategies, timeframe]
+  );
+
+  const openSignalRecord = useCallback(
+    (
+      kind: SignalInspectKind,
+      ref: string,
+      opts?: {
+        strategyId?: string | null;
+        ownStrategyId?: string | null;
+        timeframe?: string | null;
+        ownTimeframe?: string | null;
+        replace?: boolean;
+      }
+    ) => {
+      setTab('signals');
+      const url = buildSignalsUrl(kind, ref, opts);
+      pushUrl(url, Boolean(opts?.replace));
+      const [pathPart, qsPart] = url.split('?');
+      setRoute(parseLocationRoute(pathPart, qsPart ? `?${qsPart}` : ''));
+    },
+    []
+  );
+
+  const handleCopyCurrentRoute = async () => {
+    await copyShareUrl();
+    setCopiedHeaderLink(true);
+    window.setTimeout(() => setCopiedHeaderLink(false), 1800);
   };
 
   const activeStrategies = strategies.filter((s) => s.enabled);
   const usableStrategies = activeStrategies.length > 0 ? activeStrategies : strategies;
-
-  const openInLive = (sym: string, sid: string, tf?: string) => {
-    setSymbol(sym);
-    setStrategyId(sid);
-    const found = strategies.find((s) => s.id === sid);
-    setTimeframe(tf || found?.default_timeframe || found?.recommended_timeframe || timeframe);
-    setTab('live');
-  };
+  const signalsBadgeCount =
+    (summary?.open_positions_count || 0) + (summary?.active_signals_count || 0);
 
   const navItems: Array<{ id: TabId; label: string; icon: React.ReactNode; badge?: number }> = [
     { id: 'live', label: 'Canlı Takip', icon: <Activity className="h-4 w-4" /> },
+    {
+      id: 'signals',
+      label: 'Sinyaller',
+      icon: <History className="h-4 w-4" />,
+      badge: signalsBadgeCount || undefined,
+    },
     {
       id: 'scanner',
       label: 'Çoklu Tarayıcı',
@@ -209,23 +365,25 @@ export function App() {
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#070b12]/90 backdrop-blur-md">
         <div className="mx-auto max-w-[1600px] px-3 sm:px-5 h-14 flex items-center justify-between gap-3">
           {/* Marka & Sekmeler */}
-          <div className="flex items-center gap-5">
+          <div className="flex items-center gap-4">
             <div className="flex items-center gap-2">
               <div className="h-7 w-7 rounded-lg bg-gradient-to-br from-blue-500 to-cyan-400 flex items-center justify-center text-xs font-black text-slate-950">
                 S
               </div>
               <div className="leading-tight">
                 <div className="text-sm font-bold tracking-tight text-white">SMC Studio</div>
-                <div className="text-[10px] text-slate-500 hidden sm:block">Multi-Strategy Engine</div>
+                <div className="text-[10px] text-slate-500 hidden sm:block">
+                  Multi-Strategy Engine
+                </div>
               </div>
             </div>
 
-            <nav className="hidden md:flex items-center gap-1">
+            <nav className="hidden lg:flex items-center gap-1">
               {navItems.map((item) => (
                 <button
                   key={item.id}
-                  onClick={() => setTab(item.id)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  onClick={() => navigateTab(item.id)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
                     tab === item.id
                       ? 'bg-slate-800/90 text-white border border-slate-700/80'
                       : 'text-slate-400 hover:text-slate-100 hover:bg-slate-900'
@@ -244,9 +402,9 @@ export function App() {
           </div>
 
           {/* Sağ Durum Göstergeleri */}
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2">
             {/* Canlı XAUUSD & EURUSD mini fiyatlar */}
-            <div className="hidden xl:flex items-center gap-2">
+            <div className="hidden 2xl:flex items-center gap-2">
               {(['XAUUSD', 'EURUSD'] as const).map((sym) => {
                 const t = liveTicks[sym];
                 if (!t) return null;
@@ -267,7 +425,7 @@ export function App() {
 
             {summary && (
               <button
-                onClick={() => setTab('autopilot')}
+                onClick={() => navigateTab('autopilot')}
                 className="flex items-center gap-2 rounded-lg border border-slate-800 bg-[#0d1320] px-2.5 py-1 text-xs hover:border-slate-700"
               >
                 <span
@@ -280,6 +438,19 @@ export function App() {
                 </span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={handleCopyCurrentRoute}
+              className="rounded-lg border border-slate-800 bg-[#0d1320] p-1.5 text-slate-400 hover:border-blue-500 hover:text-white"
+              title="Mevcut sayfanın / işlemin özel paylaşım bağlantısını kopyala"
+            >
+              {copiedHeaderLink ? (
+                <Check className="h-3.5 w-3.5 text-emerald-400" />
+              ) : (
+                <Link2 className="h-3.5 w-3.5" />
+              )}
+            </button>
 
             <div
               className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-[#0d1320] px-2 py-1 text-[11px] text-slate-300"
@@ -326,7 +497,7 @@ export function App() {
       </header>
 
       {/* Ana İçerik */}
-      <main className="flex-1 mx-auto w-full max-w-[1600px] px-3 sm:px-5 py-4 pb-20 md:pb-6">
+      <main className="flex-1 mx-auto w-full max-w-[1600px] px-3 sm:px-5 py-4 pb-20 lg:pb-6">
         {tab === 'live' && (
           <LiveCockpit
             symbol={symbol}
@@ -336,11 +507,26 @@ export function App() {
             watchlist={watchlist}
             strategies={usableStrategies}
             liveTicks={liveTicks}
-            onSelectSymbol={setSymbol}
-            onSelectTimeframe={setTimeframe}
+            onSelectSymbol={handleSelectSymbol}
+            onSelectTimeframe={handleSelectTimeframe}
             onSelectStrategy={handleSelectStrategy}
             onWatchlistChanged={loadWatchlist}
             onStrategiesChanged={loadStrategies}
+          />
+        )}
+
+        {tab === 'signals' && (
+          <SignalsPage
+            selectedKind={route.signalKind}
+            selectedRef={route.signalRef}
+            overrideStrategyId={route.tab === 'signals' ? route.strategyId : undefined}
+            overrideTimeframe={route.tab === 'signals' ? route.timeframe : undefined}
+            timezone={timezone}
+            strategies={usableStrategies}
+            liveTicks={liveTicks}
+            onSelectRecord={openSignalRecord}
+            onOpenInLive={openInLive}
+            onSummaryDirty={loadSummary}
           />
         )}
 
@@ -361,6 +547,17 @@ export function App() {
             strategies={strategies}
             globalSettings={globalSettings}
             initialSubTab={strategiesSubTab}
+            initialSelectedStrategyId={route.selectedCatalogStrategyId}
+            onRouteChange={(sub, selId) => {
+              setStrategiesSubTab(sub);
+              const url = buildStrategiesUrl(sub, selId);
+              pushUrl(url);
+              setRoute({
+                tab: 'strategies',
+                strategiesSubTab: sub,
+                selectedCatalogStrategyId: selId,
+              });
+            }}
             onRefreshAll={async () => {
               await Promise.all([loadStrategies(), loadSummary()]);
             }}
@@ -374,9 +571,16 @@ export function App() {
         {tab === 'autopilot' && (
           <AutopilotDesk
             summary={summary}
-            strategies={usableStrategies}
+            timezone={timezone}
+            initialBottomTab={autopilotSubTab}
+            onBottomTabChange={(sub) => {
+              setAutopilotSubTab(sub);
+              const url = buildAutopilotUrl(sub);
+              pushUrl(url);
+              setRoute({ tab: 'autopilot', autopilotSubTab: sub });
+            }}
             onSummaryUpdate={setSummary}
-            onOpenLive={openInLive}
+            onInspectSignalRecord={(kind, ref) => openSignalRecord(kind, ref)}
             onOpenStrategySettings={() => openStrategiesTab('global')}
           />
         )}
@@ -387,6 +591,18 @@ export function App() {
             strategies={usableStrategies}
             globalSettings={globalSettings}
             timezone={timezone}
+            deepRunId={route.tab === 'backtest' ? route.btRunId : undefined}
+            deepStrategyId={route.tab === 'backtest' ? route.btStrategyId : undefined}
+            deepTradeId={route.tab === 'backtest' ? route.btTradeId : undefined}
+            deepTradeUid={route.tab === 'backtest' ? route.btTradeUid : undefined}
+            deepSymbol={route.tab === 'backtest' ? route.btSymbol : undefined}
+            deepTag={route.tab === 'backtest' ? route.btTag : undefined}
+            deepOpenDossier={route.tab === 'backtest' ? route.btOpenDossier : undefined}
+            onRouteSync={(url, replace = false) => {
+              pushUrl(url, replace);
+              const [p, q] = url.split('?');
+              setRoute(parseLocationRoute(p, q ? `?${q}` : ''));
+            }}
             onStrategiesUpdated={loadStrategies}
           />
         )}
@@ -401,18 +617,18 @@ export function App() {
         )}
       </main>
 
-      {/* Mobil Alt Navigasyon */}
-      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-800 bg-[#070b12]/95 backdrop-blur-md grid grid-cols-6">
+      {/* Mobil / Tablet Alt Navigasyon */}
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 border-t border-slate-800 bg-[#070b12]/95 backdrop-blur-md grid grid-cols-7">
         {navItems.map((item) => (
           <button
             key={item.id}
-            onClick={() => setTab(item.id)}
-            className={`flex flex-col items-center justify-center gap-0.5 py-2 text-[10px] ${
+            onClick={() => navigateTab(item.id)}
+            className={`flex flex-col items-center justify-center gap-0.5 py-2 text-[10px] truncate px-0.5 ${
               tab === item.id ? 'text-blue-400 font-semibold' : 'text-slate-500'
             }`}
           >
             {item.icon}
-            <span>{item.label}</span>
+            <span className="truncate max-w-full">{item.label}</span>
           </button>
         ))}
       </nav>

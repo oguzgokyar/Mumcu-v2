@@ -612,8 +612,8 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
         }
       }
 
-      // 4B. SEÇİLİ BACKTEST İŞLEMİ — Kristal Netliğinde R:R Kutusu + Giriş -> Çıkış Yolu!
-      if (st.selectedTrade) {
+      // 4B. SEÇİLİ İŞLEM (Backtest & Sinyaller Geçmiş İşlem Ortak) — R:R Kutusu + Giriş -> Çıkış Yolu!
+      if (showRRBoxes && st.selectedTrade) {
         const tr = st.selectedTrade;
         const x1Raw = xOf(tr.entry_time);
         const x2Raw = xOf(tr.exit_time);
@@ -640,8 +640,9 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
 
           // Kalın Giriş -> Çıkış Bağlantı Yolu
           if (yExit !== null) {
+            const isSignalOnly = tr.lot_size === 0 && tr.pnl === 0 && tr.r_multiple === 0;
             const isWin = tr.pnl >= 0;
-            const pathColor = isWin ? '#22c55e' : '#f43f5e';
+            const pathColor = isSignalOnly ? '#94a3b8' : isWin ? '#22c55e' : '#f4435e';
 
             ctx.strokeStyle = pathColor;
             ctx.lineWidth = 2.4;
@@ -685,13 +686,20 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
 
             const pnlSign = tr.pnl >= 0 ? '+' : '';
             const exitLabelY = yExit <= yEntry ? yExit - 18 : yExit + 18;
+            const exitText = isSignalOnly
+              ? `${tr.exit_reason}`
+              : `${tr.exit_reason} ${pnlSign}$${tr.pnl.toFixed(Math.abs(tr.pnl) < 10 ? 2 : 0)} (${pnlSign}${tr.r_multiple}R)`;
             drawPill(
               ctx,
-              `${tr.exit_reason} ${pnlSign}$${tr.pnl.toFixed(0)} (${pnlSign}${tr.r_multiple}R)`,
+              exitText,
               exitX,
               exitLabelY,
-              isWin ? 'rgba(6, 78, 59, 0.95)' : 'rgba(136, 19, 55, 0.95)',
-              isWin ? '#d1fae5' : '#ffe4e6',
+              isSignalOnly
+                ? 'rgba(30, 41, 59, 0.95)'
+                : isWin
+                  ? 'rgba(6, 78, 59, 0.95)'
+                  : 'rgba(136, 19, 55, 0.95)',
+              isSignalOnly ? '#e2e8f0' : isWin ? '#d1fae5' : '#ffe4e6',
               pathColor,
               exitX > W - 120 ? 'right' : 'center'
             );

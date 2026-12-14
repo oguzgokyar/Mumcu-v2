@@ -1,20 +1,44 @@
 """Tek Kaynaklı Strateji Grafik Gösterge Hattı (Single Source of Truth).
 
-Canlı Kokpit (/market/live-view), Backtest son pencere (BacktestEngine.run),
-Backtest geçmiş işlem penceresi (/backtest/bars-window) ve AI Dossier (/dossier)
-aynı `build_strategy_chart_bundle` fonksiyonundan beslenir.
+Canlı Kokpit (/market/live-view), Sinyaller Sayfası (/signals/cockpit),
+Backtest son pencere (BacktestEngine.run), Backtest geçmiş işlem penceresi
+(/backtest/bars-window) ve AI Dossier (/dossier) aynı `build_strategy_chart_bundle`
+ve `build_cockpit_multi_decisions` fonksiyonlarından beslenir.
 
 Bu sayede bir stratejinin gösterge veya görsel stil yönergesinde yapılan her
-düzeltme ya da yenilik aynı anda hem Canlı Kokpite hem Backtest'e yansır.
+düzeltme ya da yenilik aynı anda Canlı Kokpite, Sinyaller sayfasına ve Backtest'e yansır.
 """
 
 from __future__ import annotations
 
-from typing import Any
+import asyncio
+import threading
+from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING, Any
 
 from app.backend.common.types import OHLCVBar, StrategyDecision
 from app.backend.engine.smc_causal import closed_only_bars
 from app.backend.strategies.base import BaseStrategy, StrategyContext, empty_overlays
+
+if TYPE_CHECKING:
+    from app.backend.engine.settings_service import StrategySettingsService
+    from app.backend.providers.router import MarketDataRouter
+    from app.backend.strategies.registry import StrategyRegistry
+
+TF_SECONDS: dict[str, int] = {
+    "1m": 60,
+    "5m": 300,
+    "15m": 900,
+    "30m": 1800,
+    "1h": 3600,
+    "4h": 14400,
+    "1d": 86400,
+}
+
+_WINDOW_CACHE_LOCK = threading.Lock()
+_WINDOW_BARS_CACHE: OrderedDict[tuple[str, str, int, int], tuple[list[OHLCVBar], str]] = OrderedDict()
+_WINDOW_CACHE_MAX = 32
 
 
 def _trim_indicator_lines(
@@ -129,3 +153,335 @@ def build_strategy_chart_bundle(
 
     overlays["strategy_id"] = strategy.id
     return decision, overlays
+
+
+def _evaluate_all_strategies_sync(
+    registry: "StrategyRegistry",
+    *,
+    eval_ids: list[str],
+    selected_strategy_id: str | None,
+    symbol: str,
+    timeframe: str,
+    bars: list[OHLCVBar],
+    live_price: float | None,
+    tp_r_multiple: float,
+    saved_params: dict[str, dict[str, Any]],
+    cutoff_time: int | None = None,
+    visible_start_time: int | None = None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, Any]]:
+    """
+    Seçili strateji için tam `build_strategy_chart_bundle` overlay + karar paketini,
+    diğer aktif stratejiler için ise aynı mum ve `cutoff_time` anındaki kararları (`all_decisions`)
+    paylaşımlı `smc_cache` ile tek geçişte üretir.
+    """
+    closed = closed_only_bars(bars)
+    overlays: dict[str, Any] = empty_overlays(selected_strategy_id)
+    decision_payload: dict[str, Any] | None = None
+    all_decisions: list[dict[str, Any]] = []
+
+    if not closed:
+        return None, [], overlays
+
+    if cutoff_time is not None:
+        eval_bars = [b for b in closed if int(b.timestamp.timestamp()) <= int(cutoff_time)]
+        if len(eval_bars) < 40:
+            eval_bars = closed
+        eval_live = (
+            float(live_price)
+            if (live_price is not None and live_price > 0)
+            else float(eval_bars[-1].close)
+        )
+    else:
+        eval_bars = closed
+        eval_live = (
+            float(live_price)
+            if (live_price is not None and live_price > 0)
+            else float(closed[-1].close)
+        )
+
+    shared_cache: dict[tuple[int, bool], dict[str, Any]] = {}
+
+    for sid in eval_ids:
+        strat = registry.get(sid)
+        if strat is None:
+            continue
+        s_params = saved_params.get(strat.id, {})
+        if strat.id == selected_strategy_id:
+            dec, overlays = build_strategy_chart_bundle(
+                strat,
+                symbol=symbol,
+                timeframe=timeframe,
+                bars=closed,
+                live_price=eval_live,
+                tp_r_multiple=tp_r_multiple,
+                params=s_params,
+                smc_cache=shared_cache if cutoff_time is None else None,
+                cutoff_time=cutoff_time,
+                visible_start_time=visible_start_time,
+            )
+            if dec is None:
+                continue
+        else:
+            s_ctx = StrategyContext(
+                symbol=symbol,
+                timeframe=timeframe,
+                bars=eval_bars,
+                live_price=eval_live,
+                tp_r_multiple=tp_r_multiple,
+                params=s_params,
+                smc_cache=shared_cache,
+            )
+            dec = strat.evaluate(s_ctx)
+
+        dumped = dec.model_dump(mode="json")
+        dumped.pop("overlays", None)
+        all_decisions.append(dumped)
+        if strat.id == selected_strategy_id:
+            decision_payload = dumped
+
+    return decision_payload, all_decisions, overlays
+
+
+async def build_cockpit_multi_decisions(
+    registry: "StrategyRegistry",
+    settings: "StrategySettingsService",
+    *,
+    symbol: str,
+    timeframe: str,
+    bars: list[OHLCVBar],
+    strategy_id: str | None = None,
+    live_price: float | None = None,
+    tp_r_multiple: float = 2.0,
+    cutoff_time: int | None = None,
+    visible_start_time: int | None = None,
+) -> tuple[str | None, dict[str, Any] | None, list[dict[str, Any]], dict[str, Any]]:
+    """
+    Canlı Kokpit (/market/live-view) ve Sinyaller Sayfası (/signals/cockpit) ortak çoklu-strateji üreticisi.
+    """
+    active_ids = settings.get_active_strategy_ids() or registry.ids()
+    strat_id = (
+        strategy_id
+        if (strategy_id and registry.get(strategy_id))
+        else (active_ids[0] if active_ids else None)
+    )
+    eval_ids = list(active_ids)
+    if strat_id and strat_id not in eval_ids:
+        eval_ids.append(strat_id)
+    saved_params = settings.get_all_effective_params()
+
+    decision_payload, all_decisions, overlays = await asyncio.to_thread(
+        _evaluate_all_strategies_sync,
+        registry,
+        eval_ids=eval_ids,
+        selected_strategy_id=strat_id,
+        symbol=symbol,
+        timeframe=timeframe,
+        bars=bars,
+        live_price=live_price,
+        tp_r_multiple=tp_r_multiple,
+        saved_params=saved_params,
+        cutoff_time=cutoff_time,
+        visible_start_time=visible_start_time,
+    )
+    return strat_id, decision_payload, all_decisions, overlays
+
+
+def _merge_sorted_bars(bar_lists: list[list[OHLCVBar]]) -> list[OHLCVBar]:
+    by_ts: dict[int, OHLCVBar] = {}
+    for seq in bar_lists:
+        for b in seq:
+            by_ts[int(b.timestamp.timestamp())] = b
+    return [by_ts[k] for k in sorted(by_ts.keys())]
+
+
+def _bisect_bar_index(bars: list[OHLCVBar], target_epoch: int) -> int:
+    """`bars[idx].timestamp <= target_epoch` koşulunu sağlayan en büyük mum indeksini döndürür."""
+    if not bars:
+        return 0
+    lo = 0
+    hi = len(bars) - 1
+    if int(bars[0].timestamp.timestamp()) >= target_epoch:
+        return 0
+    while lo < hi:
+        mid = (lo + hi + 1) >> 1
+        if int(bars[mid].timestamp.timestamp()) <= target_epoch:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+async def load_cockpit_window_bars(
+    router: "MarketDataRouter",
+    *,
+    symbol: str,
+    timeframe: str,
+    entry_epoch: int,
+    exit_epoch: int | None = None,
+    is_live: bool = False,
+    bars_before: int = 55,
+    bars_after: int = 55,
+    warmup_bars: int = 220,
+) -> tuple[list[OHLCVBar], list[OHLCVBar], str]:
+    """
+    Sinyaller sayfası ve tarihsel işlem incelemeleri için hibrit (Canlı + 4Y Parquet Arşiv)
+    ve RAM LRU önbellekli ortak mum penceresi yükleyicisi.
+
+    Hisse senetleri (AAPL, THYAO.IS vb. gece/hafta sonu seans boşlukları) ve Forex hafta sonu
+    boşluklarında mum sayısının kesilmemesi için takvim aralığını geniş sorgular ve gerçek
+    mum dizisi indeksiyle (`[entry_idx - bars_before .. end_idx + bars_after]`) dilimler.
+
+    Döndürür: `(bars_padded_for_eval, visible_bars_for_chart, used_source)`
+    """
+    tf = timeframe.lower()
+    tf_sec = TF_SECONDS.get(tf, 900)
+    anchor_end = max(entry_epoch, exit_epoch or entry_epoch)
+
+    # Hisse seansları (~6.5s/gün, 5 gün/hafta -> ~5.2x takvim çarpanı) + tatil/hafta sonu tamponu
+    cal_mult = 6 if tf_sec <= 14400 else 2
+    cal_pad_days = timedelta(days=6)
+    query_start_dt = (
+        datetime.fromtimestamp(entry_epoch, tz=timezone.utc)
+        - timedelta(seconds=tf_sec * (bars_before + warmup_bars) * cal_mult)
+        - cal_pad_days
+    )
+
+    if is_live:
+        live_bars, used_source = await router.get_bars(
+            symbol,
+            timeframe=tf,
+            limit=700,
+            closed_only=False,
+            cache_ttl_seconds=6.0,
+        )
+        e_idx_live = _bisect_bar_index(live_bars, entry_epoch) if live_bars else 0
+        need_prefix = not live_bars or e_idx_live < (bars_before + warmup_bars)
+        if need_prefix and router.archive.get_status(symbol)["ready"]:
+            try:
+                arch_bars, _ = await router.archive.load_bars(
+                    symbol,
+                    timeframe=tf,
+                    start_date=query_start_dt,
+                    end_date=datetime.now(timezone.utc),
+                    auto_sync=False,
+                    stitch_live=False,
+                )
+                if arch_bars:
+                    first_live_ts = int(live_bars[0].timestamp.timestamp()) if live_bars else None
+                    prefix = [
+                        b
+                        for b in arch_bars
+                        if first_live_ts is None or int(b.timestamp.timestamp()) < first_live_ts
+                    ]
+                    live_bars = _merge_sorted_bars([prefix, live_bars])
+                    used_source = f"archive+{used_source}"
+            except Exception:
+                pass
+
+        if not live_bars:
+            return [], [], used_source
+
+        entry_idx = _bisect_bar_index(live_bars, entry_epoch)
+        eval_start = max(0, entry_idx - bars_before - warmup_bars)
+        vis_start = max(0, entry_idx - bars_before)
+        return live_bars[eval_start:], live_bars[vis_start:], used_source
+
+    # Geçmiş (kapanmış işlem veya sonuçlanmış sinyal) penceresi
+    now_dt = datetime.now(timezone.utc)
+    now_ep = int(now_dt.timestamp())
+    query_end_dt = min(
+        now_dt,
+        datetime.fromtimestamp(anchor_end, tz=timezone.utc)
+        + timedelta(seconds=tf_sec * bars_after * cal_mult)
+        + cal_pad_days,
+    )
+    # Sinyal/işlem sonrası henüz 50+ mum oluşmaya devam ediyorsa (yakın tarihli kayıt) cache'i sabit dondurma
+    is_fully_historical = (int(query_end_dt.timestamp()) < now_ep - tf_sec * 2)
+    cache_key = (
+        symbol,
+        tf,
+        (entry_epoch // tf_sec) * tf_sec,
+        (anchor_end // tf_sec) * tf_sec,
+    )
+    if is_fully_historical:
+        with _WINDOW_CACHE_LOCK:
+            cached = _WINDOW_BARS_CACHE.get(cache_key)
+            if cached is not None:
+                _WINDOW_BARS_CACHE.move_to_end(cache_key)
+                merged_cached, src_cached = cached
+                e_idx = _bisect_bar_index(merged_cached, entry_epoch)
+                x_idx = max(e_idx, _bisect_bar_index(merged_cached, anchor_end))
+                ev_s = max(0, e_idx - bars_before - warmup_bars)
+                vs_s = max(0, e_idx - bars_before)
+                vs_e = min(len(merged_cached), x_idx + bars_after + 1)
+                return merged_cached[ev_s:vs_e], merged_cached[vs_s:vs_e], src_cached
+
+    arch_bars: list[OHLCVBar] = []
+    sources: list[str] = []
+    if router.archive.get_status(symbol)["ready"]:
+        try:
+            arch_bars, _ = await router.archive.load_bars(
+                symbol=symbol,
+                timeframe=tf,
+                start_date=query_start_dt,
+                end_date=query_end_dt,
+                auto_sync=False,
+                stitch_live=True,
+                session_align="ny_close",
+            )
+            if arch_bars:
+                sources.append("archive")
+        except Exception:
+            arch_bars = []
+
+    # Yakın tarihli işlemler veya Yahoo hisse / test sembolleri için canlı barları kesmeden birleştir
+    need_live = True
+    if arch_bars:
+        arch_end_idx = _bisect_bar_index(arch_bars, anchor_end)
+        if (len(arch_bars) - 1 - arch_end_idx) >= bars_after:
+            need_live = False
+
+    live_subset: list[OHLCVBar] = []
+    if need_live:
+        try:
+            recent_bars, live_src = await router.get_bars(
+                symbol,
+                timeframe=tf,
+                limit=700,
+                closed_only=True,
+                cache_ttl_seconds=12.0,
+            )
+            q_start_ep = int(query_start_dt.timestamp())
+            q_end_ep = int(query_end_dt.timestamp())
+            live_subset = [
+                b
+                for b in recent_bars
+                if q_start_ep <= int(b.timestamp.timestamp()) <= q_end_ep
+            ]
+            if not live_subset and not arch_bars and recent_bars:
+                live_subset = list(recent_bars)
+            if live_subset and live_src not in sources:
+                sources.append(live_src)
+        except Exception:
+            live_subset = []
+
+    merged = _merge_sorted_bars([arch_bars, live_subset])
+    used_source = "+".join(sources) if sources else "archive"
+
+    if not merged:
+        return [], [], used_source
+
+    entry_idx = _bisect_bar_index(merged, entry_epoch)
+    end_idx = max(entry_idx, _bisect_bar_index(merged, anchor_end))
+    eval_start = max(0, entry_idx - bars_before - warmup_bars)
+    vis_start = max(0, entry_idx - bars_before)
+    vis_end = min(len(merged), end_idx + bars_after + 1)
+
+    if is_fully_historical and (len(merged) - 1 - end_idx) >= bars_after:
+        with _WINDOW_CACHE_LOCK:
+            _WINDOW_BARS_CACHE[cache_key] = (merged[eval_start:vis_end], used_source)
+            if len(_WINDOW_BARS_CACHE) > _WINDOW_CACHE_MAX:
+                _WINDOW_BARS_CACHE.popitem(last=False)
+
+    return merged[eval_start:vis_end], merged[vis_start:vis_end], used_source
+

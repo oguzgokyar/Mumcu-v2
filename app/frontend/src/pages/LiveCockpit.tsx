@@ -1,13 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
-  CheckCircle2,
-  CircleDashed,
+  Check,
+  Link2,
   Plus,
   RefreshCw,
   SlidersHorizontal,
   X,
 } from 'lucide-react';
+import {
+  AllStrategiesDecisionsCard,
+  StrategyDecisionSummaryBlock,
+  getDecisionSetupBadgeClass,
+} from '../components/CockpitCards';
 import { DynamicParamsForm } from '../components/DynamicParamsForm';
 import { StrategyChartPanel } from '../components/StrategyChartPanel';
 import { api } from '../services/api';
@@ -17,6 +22,7 @@ import type {
   LiveViewResponse,
   StrategyMeta,
 } from '../types';
+import { buildLiveUrl, copyShareUrl } from '../utils/router';
 import type { ChartTimezoneId } from '../utils/timezone';
 
 const TIMEFRAMES = ['1m', '5m', '15m', '30m', '1h', '4h', '1d'];
@@ -57,6 +63,7 @@ export const LiveCockpit: React.FC<Props> = ({
   const [draftParams, setDraftParams] = useState<Record<string, unknown>>({});
   const [savingParams, setSavingParams] = useState(false);
   const [newSym, setNewSym] = useState('');
+  const [copiedLink, setCopiedLink] = useState(false);
 
   // Blueprint §13: istek generation sayacı + AbortController (son seçim kazanır)
   const genRef = useRef(0);
@@ -141,12 +148,13 @@ export const LiveCockpit: React.FC<Props> = ({
   };
 
   const decision = data?.decision;
-  const setupBadge =
-    decision?.setup === 'BUY'
-      ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
-      : decision?.setup === 'SELL'
-        ? 'bg-rose-500/15 text-rose-400 border-rose-500/30'
-        : 'bg-slate-800/80 text-slate-300 border-slate-700';
+  const setupBadge = getDecisionSetupBadgeClass(decision?.setup);
+
+  const handleCopyLiveLink = async () => {
+    await copyShareUrl(buildLiveUrl(symbol, timeframe, strategyId));
+    setCopiedLink(true);
+    window.setTimeout(() => setCopiedLink(false), 1800);
+  };
 
   return (
     <div className="flex flex-col gap-3">
@@ -233,8 +241,17 @@ export const LiveCockpit: React.FC<Props> = ({
               </button>
             )}
           <button
+            type="button"
+            onClick={handleCopyLiveLink}
+            className="ml-1 inline-flex items-center gap-1 rounded-md border border-slate-800 px-2 py-1 text-[11px] text-slate-300 hover:border-blue-500 hover:text-white"
+            title="Bu grafik görünümünün paylaşılabilir bağlantısını kopyala"
+          >
+            {copiedLink ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Link2 className="h-3.5 w-3.5" />}
+            <span className="hidden xl:inline">{copiedLink ? 'Kopyalandı' : 'Paylaş'}</span>
+          </button>
+          <button
             onClick={() => loadView()}
-            className="ml-1 rounded-md border border-slate-800 p-1.5 text-slate-400 hover:text-white"
+            className="rounded-md border border-slate-800 p-1.5 text-slate-400 hover:text-white"
             title="Yenile"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -403,74 +420,8 @@ export const LiveCockpit: React.FC<Props> = ({
               </div>
             )}
 
-            {/* Kurulum Özeti */}
-            {decision && (
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <span className={`rounded-md border px-2 py-0.5 text-xs font-semibold ${setupBadge}`}>
-                    {decision.setup === 'NONE' ? decision.stage_code : `${decision.setup} HAZIR`}
-                  </span>
-                  <span className="font-num text-sm font-bold text-slate-100">
-                    {decision.score} <span className="text-[11px] font-normal text-slate-500">/ 100</span>
-                  </span>
-                </div>
-
-                {/* Skor Barı */}
-                <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
-                  <div
-                    className={`h-full rounded-full transition-all ${
-                      decision.score >= 70
-                        ? 'bg-emerald-500'
-                        : decision.score >= 40
-                          ? 'bg-amber-500'
-                          : 'bg-slate-600'
-                    }`}
-                    style={{ width: `${Math.min(100, decision.score)}%` }}
-                  />
-                </div>
-
-                <p className="text-xs text-slate-400 leading-relaxed">{decision.reason}</p>
-
-                {/* SL / TP Seviyeleri */}
-                {(decision.stop_loss || decision.take_profit_1) && (
-                  <div className="grid grid-cols-2 gap-1.5 pt-1">
-                    <div className="rounded-lg border border-slate-800/80 bg-[#090e18] px-2.5 py-1.5">
-                      <div className="text-[10px] text-slate-500">Yapısal SL</div>
-                      <div className="font-num text-xs text-rose-400">
-                        {decision.stop_loss?.toFixed(digits) ?? '—'}
-                      </div>
-                    </div>
-                    <div className="rounded-lg border border-slate-800/80 bg-[#090e18] px-2.5 py-1.5">
-                      <div className="text-[10px] text-slate-500">Hedef TP1</div>
-                      <div className="font-num text-xs text-emerald-400">
-                        {decision.take_profit_1?.toFixed(digits) ?? '—'}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* Canlı Şart Kontrol Listesi */}
-                <div className="pt-1 space-y-1.5">
-                  <div className="text-[11px] font-medium text-slate-400">Karar Kontrol Listesi</div>
-                  {decision.checklist.map((c, idx) => (
-                    <div
-                      key={idx}
-                      className="flex items-start gap-2 rounded-lg border border-slate-800/60 bg-[#090e18] px-2.5 py-1.5"
-                    >
-                      {c.ok ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0 mt-0.5" />
-                      ) : (
-                        <CircleDashed className="h-3.5 w-3.5 text-slate-500 shrink-0 mt-0.5" />
-                      )}
-                      <div className="min-w-0">
-                        <div className="text-[11px] font-medium text-slate-200">{c.step}</div>
-                        <div className="text-[10px] text-slate-400 truncate">{c.detail}</div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
+            {/* Kurulum Özeti (Sinyaller Sayfası ile Ortak Bileşen) */}
+            {decision && <StrategyDecisionSummaryBlock decision={decision} digits={digits} />}
           </div>
 
           {/* Piyasa Bağlamı & Veri Kalitesi (Seans, PDH/PDL, DXY SMT, Haberler) */}
@@ -566,41 +517,13 @@ export const LiveCockpit: React.FC<Props> = ({
             </div>
           )}
 
-          {/* Bu Semboldeki Tüm Stratejiler */}
-          <div className="rounded-xl border border-slate-800/80 bg-[#0d1320] p-3.5">
-            <div className="text-xs font-semibold text-slate-200 mb-2">
-              {symbol} · Tüm Stratejiler
-            </div>
-            <div className="space-y-1.5">
-              {(data?.all_decisions || []).map((d) => (
-                <button
-                  key={d.strategy_id}
-                  onClick={() => onSelectStrategy(d.strategy_id)}
-                  className={`w-full flex items-center justify-between rounded-lg border px-2.5 py-2 text-left transition ${
-                    d.strategy_id === strategyId
-                      ? 'border-blue-500/50 bg-blue-500/10'
-                      : 'border-slate-800/70 bg-[#090e18] hover:border-slate-700'
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-slate-200 truncate">{d.strategy_name}</div>
-                    <div className="text-[10px] text-slate-500 truncate">{d.stage_code}</div>
-                  </div>
-                  <span
-                    className={`font-num text-xs font-semibold px-2 py-0.5 rounded ${
-                      d.setup === 'BUY'
-                        ? 'bg-emerald-500/15 text-emerald-400'
-                        : d.setup === 'SELL'
-                          ? 'bg-rose-500/15 text-rose-400'
-                          : 'bg-slate-800 text-slate-400'
-                    }`}
-                  >
-                    {d.setup === 'NONE' ? d.score : `${d.setup} ${d.score}`}
-                  </span>
-                </button>
-              ))}
-            </div>
-          </div>
+          {/* Bu Semboldeki Tüm Stratejiler (Sinyaller Sayfası ile Ortak Bileşen) */}
+          <AllStrategiesDecisionsCard
+            title={`${symbol} · Tüm Stratejiler`}
+            decisions={data?.all_decisions || []}
+            selectedStrategyId={strategyId}
+            onSelectStrategy={onSelectStrategy}
+          />
         </div>
       </div>
     </div>

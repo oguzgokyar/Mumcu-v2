@@ -130,7 +130,8 @@ class DatabaseManager:
                     closed_at TEXT,
                     expires_at TEXT,
                     invalidation_reason TEXT,
-                    zone_key TEXT
+                    zone_key TEXT,
+                    checklist_json TEXT DEFAULT '[]'
                 );
                 CREATE INDEX IF NOT EXISTS idx_signals_status ON signals(status);
                 CREATE INDEX IF NOT EXISTS idx_signals_symbol ON signals(symbol);
@@ -183,6 +184,11 @@ class DatabaseManager:
                 CREATE INDEX IF NOT EXISTS idx_bt_ann_run ON backtest_trade_annotations(run_id);
                 """
             )
+            # Mevcut v1 veritabanlarında signals.checklist_json kolonu yoksa güvenle ekle
+            sig_cols = {r[1] for r in conn.execute("PRAGMA table_info(signals)").fetchall()}
+            if "checklist_json" not in sig_cols:
+                conn.execute("ALTER TABLE signals ADD COLUMN checklist_json TEXT DEFAULT '[]'")
+
             # Varsayılan watchlist
             cur = conn.execute("SELECT value FROM system_kv WHERE key = 'watchlist_symbols'")
             if cur.fetchone() is None:
@@ -456,6 +462,21 @@ class DatabaseManager:
             row = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
             return self._row_to_trade(row) if row else None
 
+    def get_trade_by_ref(self, ref: str | int) -> TradeRecord | None:
+        raw = str(ref).strip()
+        if not raw:
+            return None
+        with self._lock, self._connect() as conn:
+            if raw.isdigit():
+                row = conn.execute("SELECT * FROM trades WHERE id = ?", (int(raw),)).fetchone()
+                if row:
+                    return self._row_to_trade(row)
+            row = conn.execute(
+                "SELECT * FROM trades WHERE signal_uid = ? ORDER BY id DESC LIMIT 1",
+                (raw,),
+            ).fetchone()
+            return self._row_to_trade(row) if row else None
+
     def create_trade(self, trade: TradeRecord) -> TradeRecord:
         with self._lock, self._connect() as conn:
             cur = conn.execute(
@@ -534,6 +555,15 @@ class DatabaseManager:
     # ---------- Signals ----------
 
     def _row_to_signal(self, row: sqlite3.Row) -> SignalRecord:
+        raw_cl = row["checklist_json"] if "checklist_json" in row.keys() else None
+        checklist: list[dict[str, Any]] = []
+        if raw_cl:
+            try:
+                parsed = json.loads(raw_cl)
+                if isinstance(parsed, list):
+                    checklist = [c for c in parsed if isinstance(c, dict)]
+            except Exception:
+                checklist = []
         return SignalRecord(
             id=row["id"],
             signal_uid=row["signal_uid"],
@@ -554,6 +584,7 @@ class DatabaseManager:
             expires_at=_parse_iso(row["expires_at"]),
             invalidation_reason=row["invalidation_reason"],
             zone_key=row["zone_key"],
+            checklist=checklist,
         )
 
     def record_signal(self, sig: SignalRecord) -> SignalRecord:
@@ -571,8 +602,8 @@ class DatabaseManager:
                 INSERT INTO signals(
                     signal_uid, symbol, strategy_id, strategy_name, timeframe, direction,
                     entry_price, stop_loss, take_profit_1, take_profit_2, score, reason,
-                    status, created_at, expires_at, zone_key
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)
+                    status, created_at, expires_at, zone_key, checklist_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?)
                 """,
                 (
                     sig.signal_uid,
@@ -590,6 +621,7 @@ class DatabaseManager:
                     _iso(sig.created_at),
                     _iso(sig.expires_at),
                     sig.zone_key,
+                    json.dumps(sig.checklist or [], ensure_ascii=False),
                 ),
             )
             sig_id = int(cur.lastrowid)
@@ -613,6 +645,63 @@ class DatabaseManager:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM signals WHERE id = ?", (signal_id,)).fetchone()
             return self._row_to_signal(row) if row else None
+
+    def get_signal_by_ref(self, ref: str | int) -> SignalRecord | None:
+        raw = str(ref).strip()
+        if not raw:
+            return None
+        with self._lock, self._connect() as conn:
+            if raw.isdigit():
+                row = conn.execute("SELECT * FROM signals WHERE id = ?", (int(raw),)).fetchone()
+                if row:
+                    return self._row_to_signal(row)
+            row = conn.execute(
+                "SELECT * FROM signals WHERE signal_uid = ? LIMIT 1",
+                (raw,),
+            ).fetchone()
+            return self._row_to_signal(row) if row else None
+
+    def get_audit_for_item(
+        self,
+        *,
+        trade_id: int | None = None,
+        signal_uid: str | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        if trade_id is None and not signal_uid:
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if trade_id is not None:
+            clauses.append("trade_id = ?")
+            params.append(int(trade_id))
+        if signal_uid:
+            clauses.append("signal_uid = ?")
+            params.append(str(signal_uid))
+        where = " OR ".join(clauses)
+        params.append(limit)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM audit_events WHERE ({where}) ORDER BY id ASC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "id": r["id"],
+                    "ts": r["ts"],
+                    "category": r["category"],
+                    "event_type": r["event_type"],
+                    "severity": r["severity"],
+                    "symbol": r["symbol"],
+                    "strategy_id": r["strategy_id"],
+                    "signal_uid": r["signal_uid"],
+                    "trade_id": r["trade_id"],
+                    "summary": r["summary"],
+                }
+            )
+        return out
 
     def update_signal_status(
         self,

@@ -9,6 +9,7 @@ import {
   Database,
   Download,
   FileText,
+  Link2,
   Play,
   Plus,
   RotateCcw,
@@ -37,6 +38,11 @@ import type {
   StrategyRiskConfig,
   TradeDossierResponse,
 } from '../types';
+import {
+  buildBacktestRunUrl,
+  buildBacktestTradeUrl,
+  copyShareUrl,
+} from '../utils/router';
 import {
   formatDateTimeInTz,
   formatTimeInTz,
@@ -102,6 +108,14 @@ interface Props {
   strategies: StrategyMeta[];
   globalSettings?: GlobalSettings | null;
   timezone: ChartTimezoneId;
+  deepRunId?: string;
+  deepStrategyId?: string;
+  deepTradeId?: number;
+  deepTradeUid?: string;
+  deepSymbol?: string;
+  deepTag?: string;
+  deepOpenDossier?: boolean;
+  onRouteSync?: (url: string, replace?: boolean) => void;
   onStrategiesUpdated?: () => Promise<void> | void;
 }
 
@@ -110,6 +124,14 @@ export const BacktestStudio: React.FC<Props> = ({
   strategies,
   globalSettings,
   timezone,
+  deepRunId,
+  deepStrategyId,
+  deepTradeId,
+  deepTradeUid,
+  deepSymbol,
+  deepTag,
+  deepOpenDossier,
+  onRouteSync,
   onStrategiesUpdated,
 }) => {
   const [selectedSymbols, setSelectedSymbols] = useState<string[]>(['XAUUSD']);
@@ -456,13 +478,117 @@ export const BacktestStudio: React.FC<Props> = ({
         setSelectedTrade(lastTr);
         if (lastTr) {
           void loadTradeChartWindow(runRes, lastTr, targetStrat);
+          onRouteSync?.(
+            buildBacktestTradeUrl(runRes.run_id, sid, lastTr.id, { symbol: symbolFilter }),
+            true
+          );
+        } else {
+          onRouteSync?.(buildBacktestRunUrl(runRes.run_id, { strategyId: sid, symbol: symbolFilter }), true);
         }
       } else {
         setSelectedTrade(null);
+        onRouteSync?.(buildBacktestRunUrl(runRes.run_id), true);
       }
     },
-    [loadTradeChartWindow]
+    [loadTradeChartWindow, onRouteSync]
   );
+
+  // Paylaşılan özel linkten (/backtest/runs/:runId/:strategyId/trades/:tradeId veya /backtest/trade/:uid) otomatik yükleme
+  const lastDeepKeyRef = React.useRef<string>('');
+  useEffect(() => {
+    const deepKey = `${deepRunId || ''}|${deepStrategyId || ''}|${deepTradeId ?? ''}|${deepTradeUid || ''}|${deepSymbol || ''}|${deepTag || ''}|${deepOpenDossier ? '1' : '0'}`;
+    if (!deepRunId && !deepTradeUid) return;
+    if (lastDeepKeyRef.current === deepKey) return;
+    // Zaten hafızada aynı run + aynı seçili trade yüklüyse tekrar çekme
+    if (
+      result &&
+      deepRunId &&
+      result.run_id === deepRunId &&
+      (!deepStrategyId || activeResultStrat === deepStrategyId) &&
+      (!deepTradeId || selectedTrade?.id === deepTradeId) &&
+      !deepOpenDossier
+    ) {
+      lastDeepKeyRef.current = deepKey;
+      return;
+    }
+    lastDeepKeyRef.current = deepKey;
+
+    let cancelled = false;
+    (async () => {
+      setError(null);
+      try {
+        let targetRunId = deepRunId;
+        let targetStratId = deepStrategyId;
+        let targetTradeId = deepTradeId;
+        let preloadedDossier: TradeDossierResponse | null = null;
+
+        if (!targetRunId && deepTradeUid) {
+          preloadedDossier = await api.getTradeDossier(deepTradeUid);
+          targetRunId = preloadedDossier.run_id;
+          targetStratId = preloadedDossier.strategy_id;
+          targetTradeId = preloadedDossier.trade_id;
+        }
+        if (!targetRunId || cancelled) return;
+
+        const loadedRun =
+          result && result.run_id === targetRunId ? result : await api.getBacktestRun(targetRunId);
+        if (cancelled) return;
+
+        setResult(loadedRun);
+        const symF = deepSymbol || 'ALL';
+        const tagF = deepTag || 'ALL';
+        setActiveSymbolFilter(symF);
+        setActiveTagTab(tagF);
+
+        const stratObj =
+          (targetStratId
+            ? loadedRun.results.find((r) => r.strategy_id === targetStratId)
+            : null) || loadedRun.results[0];
+        if (!stratObj) return;
+        setActiveResultStrat(stratObj.strategy_id);
+
+        const foundTrade =
+          (targetTradeId != null
+            ? stratObj.trades.find((t) => t.id === targetTradeId)
+            : null) ||
+          (deepTradeUid
+            ? stratObj.trades.find((t) => t.trade_uid === deepTradeUid)
+            : null) ||
+          stratObj.trades[stratObj.trades.length - 1] ||
+          null;
+
+        if (foundTrade) {
+          setSelectedTrade(foundTrade);
+          await loadTradeChartWindow(loadedRun, foundTrade, stratObj);
+          if (deepOpenDossier && foundTrade.trade_uid) {
+            const dos = preloadedDossier || (await api.getTradeDossier(foundTrade.trade_uid));
+            if (!cancelled) setDossierModal(dos);
+          }
+        } else {
+          applyStrategyChart(loadedRun, stratObj, symF);
+        }
+      } catch (err) {
+        if (!cancelled) setError((err as Error).message);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    deepRunId,
+    deepStrategyId,
+    deepTradeId,
+    deepTradeUid,
+    deepSymbol,
+    deepTag,
+    deepOpenDossier,
+    result,
+    activeResultStrat,
+    selectedTrade?.id,
+    applyStrategyChart,
+    loadTradeChartWindow,
+  ]);
 
   const handleRun = async () => {
     setRunning(true);
@@ -511,7 +637,27 @@ export const BacktestStudio: React.FC<Props> = ({
     const stratObj =
       result.results.find((r) => r.strategy_id === (trade.strategy_id || activeResultStrat)) ||
       result.results[0];
+    if (stratObj) {
+      onRouteSync?.(
+        buildBacktestTradeUrl(result.run_id, stratObj.strategy_id, trade.id, {
+          symbol: activeSymbolFilter,
+          tag: activeTagTab,
+        })
+      );
+    }
     await loadTradeChartWindow(result, trade, stratObj);
+  };
+
+  const handleShareTradeLink = async (trade: BacktestTrade) => {
+    if (!result) return;
+    const sid = trade.strategy_id || activeResultStrat || result.results[0]?.strategy_id || '';
+    const url = buildBacktestTradeUrl(result.run_id, sid, trade.id, {
+      symbol: activeSymbolFilter,
+      tag: activeTagTab,
+    });
+    const full = await copyShareUrl(url);
+    onRouteSync?.(url, true);
+    showToast(`İşlem paylaşım linki kopyalandı: ${full}`);
   };
 
   const syncTradeAnnotationInState = (
@@ -2031,6 +2177,15 @@ export const BacktestStudio: React.FC<Props> = ({
                                 <div className="inline-flex items-center gap-1 ml-1">
                                   <button
                                     type="button"
+                                    onClick={() => handleShareTradeLink(currentTr)}
+                                    className="font-sans inline-flex items-center gap-1 rounded-md border border-blue-500/40 bg-blue-500/15 px-2 py-0.5 text-[10px] font-semibold text-blue-200 hover:bg-blue-500/25"
+                                    title="Bu backtest işleminin doğrudan paylaşılabilir bağlantısını kopyala"
+                                  >
+                                    <Link2 className="h-3 w-3" />
+                                    Linki Paylaş
+                                  </button>
+                                  <button
+                                    type="button"
                                     disabled={loadingDossierUid === currentTr.trade_uid}
                                     onClick={() => handleCopyAiPrompt(currentTr.trade_uid!, false)}
                                     className="font-sans inline-flex items-center gap-1 rounded-md border border-purple-500/40 bg-purple-500/15 px-2 py-0.5 text-[10px] font-semibold text-purple-200 hover:bg-purple-500/25 disabled:opacity-50"
@@ -2375,6 +2530,14 @@ export const BacktestStudio: React.FC<Props> = ({
                                 >
                                   {t.trade_uid && (
                                     <div className="inline-flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleShareTradeLink(t)}
+                                        className="rounded border border-blue-500/35 bg-blue-500/10 p-1 text-blue-300 hover:bg-blue-500/25"
+                                        title="İşlem paylaşım linkini kopyala"
+                                      >
+                                        <Link2 className="h-3 w-3" />
+                                      </button>
                                       <button
                                         type="button"
                                         onClick={() => handleCopyUid(t.trade_uid!)}

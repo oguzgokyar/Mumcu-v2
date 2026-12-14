@@ -154,13 +154,19 @@ def create_app(
         if assets_dir.exists():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
+        dist_root = FRONTEND_DIST.resolve()
+
         @app.get("/{full_path:path}")
         async def serve_spa(full_path: str):
             if full_path.startswith("api/") or full_path == "ws":
                 return JSONResponse(status_code=404, content={"detail": "Not found"})
-            candidate = FRONTEND_DIST / full_path
-            if full_path and candidate.is_file():
-                return FileResponse(str(candidate))
+            if full_path and ":" not in full_path and ".." not in full_path:
+                try:
+                    candidate = (FRONTEND_DIST / full_path).resolve()
+                    if candidate.is_relative_to(dist_root) and candidate.is_file():
+                        return FileResponse(str(candidate))
+                except OSError:
+                    pass
             return FileResponse(str(FRONTEND_DIST / "index.html"))
 
     return app

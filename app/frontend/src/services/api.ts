@@ -13,7 +13,10 @@ import type {
   ScannerSnapshot,
   SettingsExportBundle,
   ShieldConfig,
+  SignalInspectKind,
   SignalItem,
+  SignalsCockpitResponse,
+  SignalsFeedResponse,
   SmcOverlays,
   StrategyMeta,
   StrategyRiskConfig,
@@ -171,6 +174,25 @@ export const api = {
     request<{ trades: TradeItem[] }>(`/trades${status ? `?status=${status}` : ''}`),
   getSignals: (status?: string) =>
     request<{ signals: SignalItem[] }>(`/signals${status ? `?status=${status}` : ''}`),
+  getSignalsFeed: (limit = 120) =>
+    request<SignalsFeedResponse>(`/signals/feed?limit=${limit}`),
+  getSignalsCockpit: (
+    params: {
+      kind: SignalInspectKind;
+      ref: string;
+      strategy_id?: string;
+      timeframe?: string;
+    },
+    signal?: AbortSignal
+  ) => {
+    const q = new URLSearchParams({
+      kind: params.kind,
+      ref: params.ref,
+    });
+    if (params.strategy_id) q.set('strategy_id', params.strategy_id);
+    if (params.timeframe) q.set('timeframe', params.timeframe);
+    return request<SignalsCockpitResponse>(`/signals/cockpit?${q.toString()}`, { signal });
+  },
   executeSignal: (signalId: number, force = false) =>
     request<{ ok: boolean; trade: TradeItem }>(`/signals/${signalId}/execute?force=${force}`, {
       method: 'POST',

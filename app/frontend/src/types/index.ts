@@ -238,6 +238,12 @@ export interface TradeItem {
   sl_risk_usd?: number | null;
   tp_val_usd?: number | null;
   r_multiple?: number | null;
+  planned_rr?: number | null;
+  risk_pips?: number | null;
+  duration_min?: number | null;
+  exit_reason_label?: string | null;
+  signal_score?: number | null;
+  entry_reason?: string | null;
 }
 
 export interface SignalItem {
@@ -256,8 +262,13 @@ export interface SignalItem {
   reason: string;
   status: 'ACTIVE' | 'EXECUTED' | 'EXPIRED' | 'CANCELLED';
   created_at: string;
+  closed_at?: string | null;
   expires_at?: string | null;
   invalidation_reason?: string | null;
+  invalidation_label?: string | null;
+  zone_key?: string | null;
+  checklist?: Array<{ step: string; ok: boolean; detail: string }>;
+  linked_trade_id?: number | null;
 }
 
 export interface MarketContextView {
@@ -354,11 +365,15 @@ export interface ScannerSnapshot {
 
 export interface ShieldConfig {
   calendar_guard_enabled: boolean;
+  block_holidays?: boolean;
+  block_weekly_open?: boolean;
   news_guard_enabled: boolean;
   news_before_min: number;
   news_after_min: number;
   reentry_cooldown_min: number;
   max_feed_drift_atr: number;
+  max_signal_drift_r?: number;
+  cap_at_next_h1_close?: boolean;
   zone_reuse_ttl_hours: number;
 }
 
@@ -397,6 +412,8 @@ export interface AuditEvent {
   severity: string;
   symbol?: string | null;
   strategy_id?: string | null;
+  signal_uid?: string | null;
+  trade_id?: number | null;
   summary: string;
 }
 
@@ -732,4 +749,37 @@ export interface SettingsExportBundle {
   exported_at: string;
   schema_version: number;
   settings: Record<string, unknown>;
+}
+
+export type SignalInspectKind = 'position' | 'trade' | 'signal';
+
+export interface SignalsFeedResponse {
+  trades: TradeItem[];
+  signals: SignalItem[];
+}
+
+export interface SignalsCockpitResponse {
+  resolved_kind: SignalInspectKind;
+  lifecycle_note?: string | null;
+  symbol: string;
+  spec: InstrumentItem;
+  timeframe: string;
+  own_strategy_id: string;
+  own_strategy_name: string;
+  own_timeframe: string;
+  selected_strategy_id: string | null;
+  source: string;
+  price_basis?: string;
+  is_live: boolean;
+  tick: LiveTick | null;
+  bars: BarData[];
+  overlays: SmcOverlays;
+  decision: StrategyDecisionView | null;
+  all_decisions: StrategyDecisionView[];
+  trade: TradeItem | null;
+  signal: SignalItem | null;
+  chart_trade: BacktestTrade | null;
+  open_positions: TradeItem[];
+  audit_timeline: AuditEvent[];
+  timestamp: string;
 }
