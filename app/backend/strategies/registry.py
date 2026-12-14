@@ -32,6 +32,7 @@ _BUILTIN_MODULES = {
     "bos_fvg_retest",
     "ob_liquidity",
     "sweep_choch",
+    "sweep_cisd_retest",
     "rsi2_ma200",
     "smc_full_suite",
 }

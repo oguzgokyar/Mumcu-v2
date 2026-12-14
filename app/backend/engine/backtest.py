@@ -61,6 +61,14 @@ from app.backend.strategies.sinyalci_mumcu_sweep_choch import (
 )
 from app.backend.strategies.smc_full_suite import SmcFullSuiteParams, _select_poi
 from app.backend.strategies.sweep_choch import SweepChochParams, _detect_sweeps, _detect_swings
+from app.backend.strategies.sweep_cisd_retest import (
+    SweepCisdRetestParams,
+    _bar_touched_ob,
+    cisd_confirm_for_sweep,
+    cisd_detect_sweeps,
+    cisd_find_external_target,
+    cisd_swings,
+)
 
 
 class _CausalPrecomputeCache:
@@ -541,6 +549,198 @@ def _make_causal_signal_fn(
 
         return eval_sinyalci_mumcu_sweep, None
 
+    if strategy.id == "sweep_cisd_retest":
+        p = SweepCisdRetestParams.model_validate(params)
+        sw_list = cisd_swings(bars, p.swing_k)
+        sw_idx_arr = [s.idx for s in sw_list]
+        sw_by_key = {(s.idx, s.kind): s for s in sw_list}
+        sweeps = cisd_detect_sweeps(bars, sw_list, atr, p)
+
+        setups_by_confirm: dict[int, list[dict[str, Any]]] = {}
+        for swp in sweeps:
+            st = cisd_confirm_for_sweep(bars, atr, swp, sw_by_key, n - 1, p)
+            if st is None:
+                continue
+            # BOS trailing için son 24 mumluk birikim bandının ana taban/tavan swing'ini bul
+            internal_bos_lvl: float | None = None
+            if p.trail_on_bos:
+                want_opp = "L" if st.direction == "BEAR" else "H"
+                lo_pos = bisect.bisect_left(sw_idx_arr, max(0, st.cisd_idx - 24))
+                hi_pos = bisect.bisect_right(sw_idx_arr, st.cisd_idx)
+                valid_int = []
+                cisd_close = bars[st.cisd_idx].close
+                for s in sw_list[lo_pos:hi_pos]:
+                    if s.kind != want_opp or s.confirmed_idx > st.cisd_idx:
+                        continue
+                    if st.direction == "BEAR":
+                        if s.price < cisd_close and not any(
+                            bars[m].close < s.price for m in range(s.idx + 1, st.cisd_idx + 1)
+                        ):
+                            valid_int.append(s)
+                    else:
+                        if s.price > cisd_close and not any(
+                            bars[m].close > s.price for m in range(s.idx + 1, st.cisd_idx + 1)
+                        ):
+                            valid_int.append(s)
+                if valid_int:
+                    internal_bos_lvl = (
+                        min(s.price for s in valid_int)
+                        if st.direction == "BEAR"
+                        else max(s.price for s in valid_int)
+                    )
+
+            setups_by_confirm.setdefault(st.cisd_idx, []).append(
+                {
+                    "setup": st,
+                    "touched": False,
+                    "prev_touched": False,
+                    "internal_bos_lvl": internal_bos_lvl,
+                }
+            )
+
+        active_cisd_setups: list[dict[str, Any]] = []
+        max_age_after_cisd = max(p.retest_window_bars, 1)
+
+        def eval_sweep_cisd(i: int):
+            if i in setups_by_confirm:
+                active_cisd_setups.extend(setups_by_confirm[i])
+                active_cisd_setups.sort(
+                    key=lambda item: (item["setup"].cisd_idx, item["setup"].sweep_idx)
+                )
+
+            bar_i = bars[i]
+            atr_now = float(atr[i]) if i < len(atr) else 0.0
+            kept: list[dict[str, Any]] = []
+            for item in active_cisd_setups:
+                st = item["setup"]
+                if (i - st.cisd_idx) > max_age_after_cisd:
+                    continue
+                if i > st.cisd_idx:
+                    if st.direction == "BEAR" and bar_i.high > st.sweep_extreme:
+                        continue
+                    if st.direction == "BULL" and bar_i.low < st.sweep_extreme:
+                        continue
+                    item["prev_touched"] = item["touched"]
+                    if _bar_touched_ob(bar_i, st, p.zone_pad_atr * atr_now):
+                        item["touched"] = True
+                else:
+                    item["prev_touched"] = False
+                kept.append(item)
+            active_cisd_setups[:] = kept
+
+            if i < 39 or not active_cisd_setups:
+                return None
+
+            chosen_item = active_cisd_setups[-1]
+            st = chosen_item["setup"]
+            live = bar_i.close
+            pad_now = p.zone_pad_atr * atr_now
+
+            if p.entry_mode == "cisd_confirm":
+                if i != st.cisd_idx:
+                    return None
+            else:
+                if i == st.cisd_idx or chosen_item["prev_touched"]:
+                    return None
+                if st.direction == "BEAR":
+                    in_zone_live = (st.cisd_level - pad_now) <= live <= st.sweep_extreme
+                    wick_reject = (
+                        bar_i.high >= (st.cisd_level - pad_now)
+                        and bar_i.close <= st.sweep_extreme
+                        and (st.cisd_level - live) <= (p.max_retest_drift_atr * atr_now)
+                    )
+                else:
+                    in_zone_live = st.sweep_extreme <= live <= (st.cisd_level + pad_now)
+                    wick_reject = (
+                        bar_i.low <= (st.cisd_level + pad_now)
+                        and bar_i.close >= st.sweep_extreme
+                        and (live - st.cisd_level) <= (p.max_retest_drift_atr * atr_now)
+                    )
+                if not (in_zone_live or wick_reject):
+                    return None
+
+            direction = Direction.BUY if st.direction == "BULL" else Direction.SELL
+            sl = (
+                st.sweep_extreme - p.sl_buffer_atr * atr_now
+                if st.direction == "BULL"
+                else st.sweep_extreme + p.sl_buffer_atr * atr_now
+            )
+            valid_sl_side = (sl < live) if direction == Direction.BUY else (sl > live)
+            if not valid_sl_side:
+                return None
+            risk_dist = abs(live - sl)
+            r_atr = (risk_dist / atr_now) if atr_now > 0 else 1.5
+            if risk_dist <= 0 or not (p.r_min_atr <= r_atr <= p.r_max_atr):
+                return None
+
+            lo_sw = bisect.bisect_left(sw_idx_arr, max(0, i - p.target_lookback_bars))
+            hi_sw = bisect.bisect_right(sw_idx_arr, i)
+            liq_target = cisd_find_external_target(
+                bars,
+                sw_list[lo_sw:hi_sw],
+                st.direction,
+                live,
+                risk_dist,
+                atr_now,
+                i,
+                p,
+            )
+            raw_tp = liq_target.tp_price if liq_target is not None else None
+            reason_suffix = (
+                f"Hedef {liq_target.kind} {liq_target.tp_price:.5g} ({liq_target.rr:.2f}R)"
+                if liq_target is not None
+                else f"TP {req.tp_r_multiple:g}R"
+            )
+            swp_ts = int(st.sweep_time.timestamp())
+            zkey = (
+                f"{sym}|{strategy.id}|{direction.value}|{swp_ts}|"
+                f"{round(st.ob_top, 5)}|{round(st.ob_bottom, 5)}"
+            )
+            meta = {"internal_bos_lvl": chosen_item["internal_bos_lvl"]}
+            return (
+                direction,
+                sl,
+                zkey,
+                f"Sweep + CISD Retest {direction.value} · {reason_suffix}",
+                raw_tp,
+                meta,
+            )
+
+        def exit_sweep_cisd(i: int, open_pos: dict[str, Any]) -> tuple[str, float] | None:
+            if not p.trail_on_bos:
+                return None
+            bar_i = bars[i]
+            trail_sl = open_pos.get("trail_sl")
+            if trail_sl is not None:
+                if open_pos["direction"] == Direction.BUY:
+                    if bar_i.open <= trail_sl:
+                        return ("TRAIL_SL", bar_i.open)
+                    if bar_i.low <= trail_sl:
+                        return ("TRAIL_SL", float(trail_sl))
+                else:
+                    if bar_i.open >= trail_sl:
+                        return ("TRAIL_SL", bar_i.open)
+                    if bar_i.high >= trail_sl:
+                        return ("TRAIL_SL", float(trail_sl))
+
+            # Bar kapanışında iç BOS kırıldıysa bir sonraki mumdan itibaren geçerli olmak üzere Trail SL tanımla
+            meta = open_pos.get("meta") or {}
+            bos_lvl = meta.get("internal_bos_lvl")
+            if trail_sl is None and bos_lvl is not None:
+                atr_i = float(atr[i]) if i < len(atr) else 0.0
+                buf_t = 0.05 * atr_i
+                if open_pos["direction"] == Direction.SELL and bar_i.close < bos_lvl:
+                    cand = bar_i.high + buf_t
+                    if cand < open_pos["stop_loss"]:
+                        open_pos["trail_sl"] = cand
+                elif open_pos["direction"] == Direction.BUY and bar_i.close > bos_lvl:
+                    cand = bar_i.low - buf_t
+                    if cand > open_pos["stop_loss"]:
+                        open_pos["trail_sl"] = cand
+            return None
+
+        return eval_sweep_cisd, exit_sweep_cisd
+
     if strategy.id == "rsi2_ma200_dip":
         p = Rsi2Ma200Params.model_validate(params)
         closes = np.array([b.close for b in bars], dtype=np.float64)
@@ -906,6 +1106,7 @@ def _resolve_sl_tp(
     entry_px: float,
     direction: Direction,
     raw_sl: float,
+    raw_tp: float | None = None,
     atr_now: float,
     pip_size: float,
     risk_cfg: StrategyRiskConfig,
@@ -936,10 +1137,17 @@ def _resolve_sl_tp(
     if risk_dist <= 0:
         return None
 
-    # 2. Take Profit
+    # 2. Take Profit (strateji yapısal likidite TP ürettiyse ve kullanıcı özel tp_value zorlamadıysa onu koru)
     if risk_cfg.tp_mode == "rr":
-        rr = float(risk_cfg.tp_value or fallback_tp_r)
-        tp = entry_px + sign * risk_dist * rr
+        if (
+            risk_cfg.tp_value is None
+            and raw_tp is not None
+            and ((direction == Direction.BUY and raw_tp > entry_px) or (direction == Direction.SELL and raw_tp < entry_px))
+        ):
+            tp = float(raw_tp)
+        else:
+            rr = float(risk_cfg.tp_value or fallback_tp_r)
+            tp = entry_px + sign * risk_dist * rr
     elif risk_cfg.tp_mode == "atr":
         mult = float(risk_cfg.tp_value or 3.0)
         tp = entry_px + sign * (mult * atr_now if atr_now > 0 else risk_dist * fallback_tp_r)
@@ -1200,7 +1408,14 @@ def _simulate_single_strategy(
                 blocked_by_session += 1
                 continue
 
-        sig_dir, sl, zone_key, reason = sig
+        raw_tp: float | None = None
+        sig_meta: dict[str, Any] | None = None
+        if len(sig) == 4:
+            sig_dir, sl, zone_key, reason = sig
+        elif len(sig) == 5:
+            sig_dir, sl, zone_key, reason, raw_tp = sig
+        else:
+            sig_dir, sl, zone_key, reason, raw_tp, sig_meta = sig
         if zone_key and zone_key in used_zones:
             continue
 
@@ -1212,6 +1427,7 @@ def _simulate_single_strategy(
             entry_px=entry_px,
             direction=sig_dir,
             raw_sl=sl,
+            raw_tp=raw_tp,
             atr_now=atr_now,
             pip_size=spec.pip_size,
             risk_cfg=eff_risk,
@@ -1240,6 +1456,7 @@ def _simulate_single_strategy(
             "reason": reason,
             "best_price": entry_px,
             "worst_price": entry_px,
+            "meta": sig_meta,
         }
         if zone_key:
             used_zones.add(zone_key)
