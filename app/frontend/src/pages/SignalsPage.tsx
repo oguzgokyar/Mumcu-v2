@@ -342,6 +342,32 @@ export const SignalsPage: React.FC<Props> = ({
     }
   };
 
+  const trade = data?.trade || null;
+  const sig = data?.signal || null;
+  const decision = data?.decision || null;
+  const setupBadge = getDecisionSetupBadgeClass(decision?.setup);
+
+  const activePnl =
+    trade?.status === 'OPEN' ? (trade.unrealized_pnl ?? 0) : (trade?.pnl ?? 0);
+  const activeR = trade?.r_multiple ?? 0;
+
+  // Sinyalin veya işlemin önceki 50 ve sonraki 50 mumunu göstermek için odak çapa noktası.
+  // NOT: Hook'lar her render'da aynı sırada çağrılmalı; bu yüzden erken return'den ÖNCE olmalı.
+  const focusAnchorEpoch = useMemo(() => {
+    if (data?.resolved_kind === 'signal' && sig) {
+      const ep = Math.floor(new Date(sig.created_at).getTime() / 1000);
+      return Number.isFinite(ep) ? { start: ep, end: ep } : null;
+    }
+    if (trade) {
+      const startEp = Math.floor(new Date(trade.entry_time).getTime() / 1000);
+      const endEp = trade.exit_time
+        ? Math.floor(new Date(trade.exit_time).getTime() / 1000)
+        : startEp;
+      return Number.isFinite(startEp) ? { start: startEp, end: Math.max(startEp, endEp) } : null;
+    }
+    return null;
+  }, [data?.resolved_kind, sig, trade]);
+
   // Henüz hiçbir işlem veya sinyal yoksa temiz boş durum
   if (!feedLoading && !loading && !selectedRef && feedTrades.length === 0 && feedSignals.length === 0) {
     return (
@@ -358,31 +384,6 @@ export const SignalsPage: React.FC<Props> = ({
       </div>
     );
   }
-
-  const trade = data?.trade || null;
-  const sig = data?.signal || null;
-  const decision = data?.decision || null;
-  const setupBadge = getDecisionSetupBadgeClass(decision?.setup);
-
-  const activePnl =
-    trade?.status === 'OPEN' ? (trade.unrealized_pnl ?? 0) : (trade?.pnl ?? 0);
-  const activeR = trade?.r_multiple ?? 0;
-
-  // Sinyalin veya işlemin önceki 50 ve sonraki 50 mumunu göstermek için odak çapa noktası
-  const focusAnchorEpoch = useMemo(() => {
-    if (data?.resolved_kind === 'signal' && sig) {
-      const ep = Math.floor(new Date(sig.created_at).getTime() / 1000);
-      return Number.isFinite(ep) ? { start: ep, end: ep } : null;
-    }
-    if (trade) {
-      const startEp = Math.floor(new Date(trade.entry_time).getTime() / 1000);
-      const endEp = trade.exit_time
-        ? Math.floor(new Date(trade.exit_time).getTime() / 1000)
-        : startEp;
-      return Number.isFinite(startEp) ? { start: startEp, end: Math.max(startEp, endEp) } : null;
-    }
-    return null;
-  }, [data?.resolved_kind, sig, trade]);
 
   return (
     <div className="flex flex-col gap-3">
