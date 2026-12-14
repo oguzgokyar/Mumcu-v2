@@ -42,10 +42,11 @@ const ALL_LAYERS_OFF: LayerVisibility = {
   liquidity: false,
   indicators: false,
   markers: false,
+  rrBox: true,
 };
 
-function layersFromMeta(meta: OverlayLayerMeta[] | undefined): LayerVisibility {
-  const next: LayerVisibility = { ...ALL_LAYERS_OFF };
+function layersFromMeta(meta: OverlayLayerMeta[] | undefined, keepRrBox = true): LayerVisibility {
+  const next: LayerVisibility = { ...ALL_LAYERS_OFF, rrBox: keepRrBox };
   if (!meta || meta.length === 0) return next;
   for (const m of meta) {
     next[m.key] = Boolean(m.default_visible);
@@ -123,7 +124,7 @@ export const StrategyChartPanel: React.FC<StrategyChartPanelProps> = ({
       .join(',')}`;
     if (lastSchemaRef.current !== sig) {
       lastSchemaRef.current = sig;
-      setLayers(layersFromMeta(meta));
+      setLayers((prev) => layersFromMeta(meta, prev.rrBox !== false));
     }
   }, [overlays?.strategy_id, overlays?.layers_meta, strategyId]);
 
@@ -238,6 +239,25 @@ export const StrategyChartPanel: React.FC<StrategyChartPanelProps> = ({
             {overlays && (overlays.layers_meta?.length ?? 0) === 0 && (
               <span className="text-[11px] text-slate-500">Özel katman yok</span>
             )}
+            {backtestTrades.length === 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  setLayers((prev) => ({
+                    ...prev,
+                    rrBox: prev.rrBox === false,
+                  }))
+                }
+                title="Canlı Kurulum ve Açık Pozisyon SL/TP (R:R) Kutusunu Göster / Gizle"
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition ${
+                  layers.rrBox !== false
+                    ? LAYER_ACTIVE_STYLES.emerald
+                    : 'border-slate-800 bg-transparent text-slate-500 hover:text-slate-300'
+                }`}
+              >
+                <span>SL/TP Kutusu</span>
+              </button>
+            )}
           </div>
 
           {headerExtra}
@@ -278,6 +298,7 @@ export const StrategyChartPanel: React.FC<StrategyChartPanelProps> = ({
       >
         <ChartCanvas
           chartKey={`${chartKey}-${isFullscreen ? 'fs' : 'std'}`}
+          strategyId={strategyId}
           bars={bars}
           overlays={overlays}
           layers={layers}

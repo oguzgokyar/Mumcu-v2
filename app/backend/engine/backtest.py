@@ -67,6 +67,8 @@ from app.backend.strategies.sweep_cisd_retest import (
     cisd_confirm_for_sweep,
     cisd_detect_sweeps,
     cisd_find_external_target,
+    cisd_is_pre_retest_exhausted,
+    cisd_rolling_sma,
     cisd_swings,
 )
 
@@ -551,6 +553,8 @@ def _make_causal_signal_fn(
 
     if strategy.id == "sweep_cisd_retest":
         p = SweepCisdRetestParams.model_validate(params)
+        sma_vals = cisd_rolling_sma(bars, p.trend_sma_period) if p.trend_sma_period > 0 else [None] * n
+        min_req_idx = max(40, p.trend_sma_period) - 1
         sw_list = cisd_swings(bars, p.swing_k)
         sw_idx_arr = [s.idx for s in sw_list]
         sw_by_key = {(s.idx, s.kind): s for s in sw_list}
@@ -560,6 +564,10 @@ def _make_causal_signal_fn(
         for swp in sweeps:
             st = cisd_confirm_for_sweep(bars, atr, swp, sw_by_key, n - 1, p)
             if st is None:
+                continue
+            if p.entry_mode == "retest" and cisd_is_pre_retest_exhausted(
+                bars[st.cisd_idx], st, float(atr[st.cisd_idx]), p
+            ):
                 continue
             # BOS trailing için son 24 mumluk birikim bandının ana taban/tavan swing'ini bul
             internal_bos_lvl: float | None = None
@@ -594,6 +602,7 @@ def _make_causal_signal_fn(
                     "setup": st,
                     "touched": False,
                     "prev_touched": False,
+                    "exhausted_prev": False,
                     "internal_bos_lvl": internal_bos_lvl,
                 }
             )
@@ -620,19 +629,37 @@ def _make_causal_signal_fn(
                         continue
                     if st.direction == "BULL" and bar_i.low < st.sweep_extreme:
                         continue
+                    if item["exhausted_prev"]:
+                        continue
                     item["prev_touched"] = item["touched"]
                     if _bar_touched_ob(bar_i, st, p.zone_pad_atr * atr_now):
                         item["touched"] = True
+                    elif (
+                        p.entry_mode == "retest"
+                        and not item["touched"]
+                        and cisd_is_pre_retest_exhausted(bar_i, st, atr_now, p)
+                    ):
+                        item["exhausted_prev"] = True
                 else:
                     item["prev_touched"] = False
                 kept.append(item)
             active_cisd_setups[:] = kept
 
-            if i < 39 or not active_cisd_setups:
+            if i < min_req_idx or not active_cisd_setups:
                 return None
 
             chosen_item = active_cisd_setups[-1]
             st = chosen_item["setup"]
+            direction = Direction.BUY if st.direction == "BULL" else Direction.SELL
+
+            if p.trend_sma_period > 0:
+                sma_i = sma_vals[i]
+                if sma_i is not None:
+                    if direction == Direction.BUY and bar_i.close < sma_i:
+                        return None
+                    if direction == Direction.SELL and bar_i.close > sma_i:
+                        return None
+
             live = bar_i.close
             pad_now = p.zone_pad_atr * atr_now
 
@@ -659,7 +686,6 @@ def _make_causal_signal_fn(
                 if not (in_zone_live or wick_reject):
                     return None
 
-            direction = Direction.BUY if st.direction == "BULL" else Direction.SELL
             sl = (
                 st.sweep_extreme - p.sl_buffer_atr * atr_now
                 if st.direction == "BULL"
@@ -709,24 +735,14 @@ def _make_causal_signal_fn(
         def exit_sweep_cisd(i: int, open_pos: dict[str, Any]) -> tuple[str, float] | None:
             if not p.trail_on_bos:
                 return None
+            # Not: Aktif trail_sl kontrolü muhafazakâr öncelik (SL -> TRAIL_SL -> TP) için
+            # ana bar döngüsünde TP1_HIT'ten önce yürütülür; burada yalnızca yeni BOS kırılımı izlenir.
+            if open_pos.get("trail_sl") is not None:
+                return None
             bar_i = bars[i]
-            trail_sl = open_pos.get("trail_sl")
-            if trail_sl is not None:
-                if open_pos["direction"] == Direction.BUY:
-                    if bar_i.open <= trail_sl:
-                        return ("TRAIL_SL", bar_i.open)
-                    if bar_i.low <= trail_sl:
-                        return ("TRAIL_SL", float(trail_sl))
-                else:
-                    if bar_i.open >= trail_sl:
-                        return ("TRAIL_SL", bar_i.open)
-                    if bar_i.high >= trail_sl:
-                        return ("TRAIL_SL", float(trail_sl))
-
-            # Bar kapanışında iç BOS kırıldıysa bir sonraki mumdan itibaren geçerli olmak üzere Trail SL tanımla
             meta = open_pos.get("meta") or {}
             bos_lvl = meta.get("internal_bos_lvl")
-            if trail_sl is None and bos_lvl is not None:
+            if bos_lvl is not None:
                 atr_i = float(atr[i]) if i < len(atr) else 0.0
                 buf_t = 0.05 * atr_i
                 if open_pos["direction"] == Direction.SELL and bar_i.close < bos_lvl:
@@ -1137,13 +1153,17 @@ def _resolve_sl_tp(
     if risk_dist <= 0:
         return None
 
-    # 2. Take Profit (strateji yapısal likidite TP ürettiyse ve kullanıcı özel tp_value zorlamadıysa onu koru)
+    # 2. Take Profit (strateji yapısal likidite TP ürettiyse ve dolum anında R:R >= 1.15 korunuyorsa onu kullan)
     if risk_cfg.tp_mode == "rr":
-        if (
-            risk_cfg.tp_value is None
-            and raw_tp is not None
-            and ((direction == Direction.BUY and raw_tp > entry_px) or (direction == Direction.SELL and raw_tp < entry_px))
-        ):
+        if risk_cfg.tp_value is None and raw_tp is not None:
+            if (direction == Direction.BUY and raw_tp <= entry_px) or (
+                direction == Direction.SELL and raw_tp >= entry_px
+            ):
+                return None
+            fill_rr = abs(float(raw_tp) - entry_px) / risk_dist
+            if fill_rr < 1.15:
+                # Açılış boşluğu (gap) nedeniyle dış likidite hedefine mesafe < 1.15R altına düştüyse bozuk R:R ile girme
+                return None
             tp = float(raw_tp)
         else:
             rr = float(risk_cfg.tp_value or fallback_tp_r)
@@ -1285,11 +1305,16 @@ def _simulate_single_strategy(
                     open_pos["worst_price"] = bar.high
 
             exit_slip = _half_spread_price(bar.timestamp)
+            active_trail = open_pos.get("trail_sl") if i > open_pos["entry_idx"] else None
             if direction == Direction.BUY:
                 if bar.open <= sl:
                     exit_reason, exit_price = "SL_HIT", bar.open - exit_slip
+                elif active_trail is not None and bar.open <= active_trail:
+                    exit_reason, exit_price = "TRAIL_SL", bar.open - exit_slip
                 elif bar.low <= sl:
                     exit_reason, exit_price = "SL_HIT", sl - exit_slip
+                elif active_trail is not None and bar.low <= active_trail:
+                    exit_reason, exit_price = "TRAIL_SL", float(active_trail) - exit_slip
                 elif bar.open >= tp:
                     exit_reason, exit_price = "TP1_HIT", bar.open
                 elif bar.high >= tp:
@@ -1297,8 +1322,12 @@ def _simulate_single_strategy(
             else:
                 if bar.open >= sl:
                     exit_reason, exit_price = "SL_HIT", bar.open + exit_slip
+                elif active_trail is not None and bar.open >= active_trail:
+                    exit_reason, exit_price = "TRAIL_SL", bar.open + exit_slip
                 elif bar.high >= sl:
                     exit_reason, exit_price = "SL_HIT", sl + exit_slip
+                elif active_trail is not None and bar.high >= active_trail:
+                    exit_reason, exit_price = "TRAIL_SL", float(active_trail) + exit_slip
                 elif bar.open <= tp:
                     exit_reason, exit_price = "TP1_HIT", bar.open
                 elif bar.low <= tp:
@@ -2251,14 +2280,14 @@ class BacktestEngine:
         entry_decision = None
         entry_overlays: dict[str, Any] = {}
         if strat is not None and bars_padded:
-            # Giriş sonraki mumun açılışında olduğu için karar bir önceki kapanmış mumda verilir
+            # Giriş sonraki mumun açılışında olduğu için karar bir önceki kapanmış mumun kapanışında (live_price=None) verilir
             entry_decision, entry_overlays = await asyncio.to_thread(
                 build_strategy_chart_bundle,
                 strat,
                 symbol=sym,
                 timeframe=tf,
                 bars=bars_padded,
-                live_price=float(trade["entry_price"]),
+                live_price=None,
                 tp_r_multiple=tp_r_mult,
                 params=params,
                 cutoff_time=entry_t - 1,

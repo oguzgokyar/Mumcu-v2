@@ -4,17 +4,22 @@ Tamamen nedensel (sıfır look-ahead, önek-eşdeğer) kronolojik algoritma:
 1. Fraktal Swing tespiti (swing_k mum gecikmeli onay: confirmed_idx = idx + swing_k).
 2. İç Likidite Süpürmesi (BSL / SSL Sweep / Judas Swing): onaylı swing aşılır, mum kapanışı
    izin verilen aşım (sweep_max_overshoot_atr) içinde kalır.
-3. CISD (Change in State of Delivery) & Order Block Onayı: süpürmeyi izleyen <= cisd_window_bars
-   içinde fiyat ters yönde süpürme (OB) mumunun eşik seviyesini (wick: alt/üst fitil veya
-   body: gövde açılışı) mum kapanışıyla kırar.
-4. Giriş Tetiği:
-   - retest (varsayılan): kırılan OB/CISD eşiğine yapılan ilk geri çekilme / fitil reddi.
-   - cisd_confirm: doğrudan CISD yutan mumunun kapanışı.
-5. Yapısal SL & Dış Likidite Hedefi (Draw on Liquidity):
+3. Gerçek ICT CISD (Change in State of Delivery) & Order Block Onayı:
+   - Likiditeye fiyatı taşıyan karşıt renkli teslimat mumu (BEAR için yükseliş close > open,
+     BULL için düşüş close < open) tespit edilir.
+   - Süpürmeyi izleyen <= cisd_window_bars içinde ters yönlü gövdeli mum bu teslimat mumunun
+     eşik seviyesini (wick: alt/üst fitil veya body: gövde açılışı) ve süpürülen swing'i
+     kapanışla kırar.
+4. Giriş Tetiği & Tükenme Koruması:
+   - retest (varsayılan): fiyat hedefe/uzağa (> max_pre_retest_run_atr) kaçıp tükenmeden önce
+     kırılan OB/CISD eşiğine yapılan ilk geri çekilme veya fitil reddi.
+   - cisd_confirm: doğrudan CISD onay mumunun kapanışı.
+   - Opsiyonel Nedensel Trend Filtresi (trend_sma_period: 0 = kapalı, varsayılan 50 = SMA yön uyumu).
+5. Yapısal SL, BOS İz Süren Stop & Dış Likidite Hedefi (Draw on Liquidity):
    - SL = sweep ekstrem fitili ∓ sl_buffer_atr × ATR(14).
    - TP = karşı yöndeki kırılmamış dış Swing Low / High (SSL / BSL) likidite havuzu
      ([min_target_rr, max_target_rr] bandında en yakın dış havuz; yoksa global R:R çarpanı).
-   - Opsiyonel BOS Sonrası İz Süren Stop (Protected High / Low — kırılım mumunun ters fitili).
+   - BOS Sonrası İz Süren Stop (Protected High / Low — kırılım mumunun ters fitili).
 """
 
 from __future__ import annotations
@@ -75,7 +80,7 @@ class SweepCisdRetestParams(BaseModel):
     cisd_level_mode: Literal["wick", "body"] = Field(
         default="wick",
         title="CISD / OB Eşik Tipi",
-        description="wick: süpürme mumunun karşı fitil ucu (OB Low/High); body: gövde tabanı/tavanı",
+        description="wick: teslimat mumunun karşı fitil ucu (OB Low/High); body: gövde açılışı",
     )
     entry_mode: Literal["retest", "cisd_confirm"] = Field(
         default="retest",
@@ -102,6 +107,20 @@ class SweepCisdRetestParams(BaseModel):
         le=2.5,
         title="Max Retest Uzaklaşma (ATR)",
         description="Fitil retest mumunun kapanışta CISD eşiğinden en fazla uzaklaşabileceği ATR mesafesi",
+    )
+    max_pre_retest_run_atr: float = Field(
+        default=2.4,
+        ge=0.8,
+        le=6.0,
+        title="Retest Öncesi Tükenme Sınırı (ATR)",
+        description="Retest gerçekleşmeden fiyat CISD eşiğinden bu kadar ATR uzaklaşırsa kurulum tükenmiş sayılır",
+    )
+    trend_sma_period: int = Field(
+        default=50,
+        ge=0,
+        le=200,
+        title="Trend SMA Filtresi (0=Kapalı)",
+        description="0 ise her iki yöne açık; >0 ise yalnızca SMA trend yönündeki kurulumları işleme alır",
     )
     sl_buffer_atr: float = Field(
         default=0.10,
@@ -160,7 +179,7 @@ class SweepCisdRetestParams(BaseModel):
     trail_on_bos: bool = Field(
         default=True,
         title="BOS Sonrası İz Süren Stop",
-        description="Giriş sonrası iç karşıt swing gövdeyle kırıldığında (BOS) kırılım mumunun ters fitiline stop taşır",
+        description="Giriş sonrası birikim bandı taban/tavanı kırıldığında (BOS) kırılım mumunun ters fitiline stop taşır",
     )
 
 
@@ -211,6 +230,22 @@ class CisdLiquidityTarget:
     timestamp: datetime
 
 
+def cisd_rolling_sma(bars: Sequence[OHLCVBar], period: int) -> list[float | None]:
+    """Tamamen önek-eşdeğer (yalnızca son `period` kapanmış muma bağlı) nedensel SMA."""
+    n = len(bars)
+    if period <= 0 or n == 0:
+        return [None] * n
+    out: list[float | None] = [None] * n
+    acc = 0.0
+    for i, b in enumerate(bars):
+        acc += float(b.close)
+        if i >= period:
+            acc -= float(bars[i - period].close)
+        if i >= period - 1:
+            out[i] = acc / period
+    return out
+
+
 def cisd_swings(bars: Sequence[OHLCVBar], k: int = 2) -> list[CisdSwing]:
     """Nedensel fraktal swing tespiti (confirmed_idx = i + k)."""
     n = len(bars)
@@ -244,7 +279,6 @@ def cisd_detect_sweeps(
     out: list[CisdSweep] = []
 
     for i, b in enumerate(bars):
-        # i - 1 veya öncesinde onaylanmış swing'ler havuza girer
         for s in by_conf.get(i - 1, []):
             if s.kind == "H":
                 intact_h.append(s)
@@ -295,6 +329,32 @@ def _ob_cisd_level(bar: OHLCVBar, direction: Literal["BULL", "BEAR"], mode: Lite
     return float(bar.high) if mode == "wick" else float(max(bar.open, bar.close))
 
 
+def _find_delivery_ob_index(
+    bars: Sequence[OHLCVBar],
+    swp: CisdSweep,
+) -> int | None:
+    """
+    ICT CISD teslimat mumunu (BSL'e taşıyan son yükseliş mumu / SSL'e taşıyan son düşüş mumu) bulur.
+    Likiditeye karşıt renkli bir teslimat bacağı yoksa None döndürür.
+    """
+    swp_bar = bars[swp.idx]
+    lo_search = max(swp.sw_idx + 1, swp.idx - 2)
+    if swp.direction == "BEAR":
+        if swp_bar.close >= swp_bar.open:
+            return swp.idx
+        for k in range(swp.idx - 1, lo_search - 1, -1):
+            if bars[k].close > bars[k].open:
+                return k
+        return None
+
+    if swp_bar.close <= swp_bar.open:
+        return swp.idx
+    for k in range(swp.idx - 1, lo_search - 1, -1):
+        if bars[k].close < bars[k].open:
+            return k
+    return None
+
+
 def cisd_confirm_for_sweep(
     bars: Sequence[OHLCVBar],
     atrs: Sequence[float],
@@ -303,58 +363,38 @@ def cisd_confirm_for_sweep(
     max_bar_idx: int,
     p: SweepCisdRetestParams,
 ) -> CisdSetup | None:
-    """Tek bir sweep için nedensel CISD + Order Block onayını bulur (yalnızca <= max_bar_idx mumlarıyla)."""
+    """Tek bir sweep için nedensel ICT CISD + Order Block onayını bulur (yalnızca <= max_bar_idx mumlarıyla)."""
     n = min(len(bars), max_bar_idx + 1)
     if swp.idx >= n:
         return None
 
-    swp_bar = bars[swp.idx]
+    ob_idx = _find_delivery_ob_index(bars, swp)
+    if ob_idx is None:
+        return None
+
+    ob_bar = bars[ob_idx]
+    cisd_level = _ob_cisd_level(ob_bar, swp.direction, p.cisd_level_mode)
     swept_kind = "H" if swp.direction == "BEAR" else "L"
     swept_sw = sw_by_key.get((swp.sw_idx, swept_kind))
     swept_time = swept_sw.timestamp if swept_sw is not None else swp.timestamp
 
-    if swp.direction == "BEAR":
-        # 1) Eğer sweep mumunun kendisi sert ters yutan (shooting star / engulfing) mumsa ve bir önceki yükseliş mumunu kırdıysa
-        if (
-            swp_bar.close < swp_bar.open
-            and swp.idx - 1 > swp.sw_idx
-            and bars[swp.idx - 1].close > bars[swp.idx - 1].open
-        ):
-            prev_ob = bars[swp.idx - 1]
-            prev_lvl = _ob_cisd_level(prev_ob, "BEAR", p.cisd_level_mode)
-            if swp_bar.close < prev_lvl and swp_bar.close < swp.swept_level:
-                ext = max(prev_ob.high, swp_bar.high)
-                return CisdSetup(
-                    direction="BEAR",
-                    sweep_idx=swp.idx,
-                    sw_idx=swp.sw_idx,
-                    swept_level=swp.swept_level,
-                    swept_swing_time=swept_time,
-                    sweep_time=swp.timestamp,
-                    ob_idx=swp.idx - 1,
-                    ob_time=prev_ob.timestamp,
-                    cisd_idx=swp.idx,
-                    cisd_time=swp_bar.timestamp,
-                    cisd_level=prev_lvl,
-                    sweep_extreme=ext,
-                    ob_bottom=prev_lvl,
-                    ob_top=ext,
-                )
+    # Eğer teslimat mumu sweep'ten önceyse (ob_idx < swp.idx), sweep mumunun kendisi de CISD kırmış olabilir
+    start_c = swp.idx if ob_idx < swp.idx else swp.idx + 1
+    end_c = min(n - 1, swp.idx + p.cisd_window_bars)
 
-        # 2) Standart kurgu (örn. 10:00 yükseliş sweep mumu -> 10:15 düşüş CISD kırılımı)
-        ob_idx = swp.idx
-        cisd_level = _ob_cisd_level(swp_bar, "BEAR", p.cisd_level_mode)
-        end_c = min(n - 1, swp.idx + p.cisd_window_bars)
-        running_ext = swp_bar.high
-        for c_idx in range(swp.idx + 1, end_c + 1):
+    if swp.direction == "BEAR":
+        running_ext = max(bars[m].high for m in range(ob_idx, swp.idx + 1))
+        for c_idx in range(start_c, end_c + 1):
             cb = bars[c_idx]
             if cb.high > running_ext:
                 running_ext = cb.high
             atr_c = float(atrs[c_idx]) if c_idx < len(atrs) and atrs[c_idx] > 0 else (cb.high - cb.low)
-            if cb.close > swp.swept_level + p.sweep_max_overshoot_atr * atr_c:
+            if c_idx > swp.idx and cb.close > swp.swept_level + p.sweep_max_overshoot_atr * atr_c:
                 # Yukarı yönlü gerçek kırılım (breakout) oldu, sweep iptal
                 return None
-            if cb.close < cisd_level and cb.close < swp.swept_level:
+            if cb.close < cb.open and cb.close < cisd_level and cb.close < swp.swept_level:
+                if running_ext <= cisd_level:
+                    return None
                 return CisdSetup(
                     direction="BEAR",
                     sweep_idx=swp.idx,
@@ -363,7 +403,7 @@ def cisd_confirm_for_sweep(
                     swept_swing_time=swept_time,
                     sweep_time=swp.timestamp,
                     ob_idx=ob_idx,
-                    ob_time=swp_bar.timestamp,
+                    ob_time=ob_bar.timestamp,
                     cisd_idx=c_idx,
                     cisd_time=cb.timestamp,
                     cisd_level=cisd_level,
@@ -373,45 +413,17 @@ def cisd_confirm_for_sweep(
                 )
         return None
 
-    # BULL simetrik akışı
-    if (
-        swp_bar.close > swp_bar.open
-        and swp.idx - 1 > swp.sw_idx
-        and bars[swp.idx - 1].close < bars[swp.idx - 1].open
-    ):
-        prev_ob = bars[swp.idx - 1]
-        prev_lvl = _ob_cisd_level(prev_ob, "BULL", p.cisd_level_mode)
-        if swp_bar.close > prev_lvl and swp_bar.close > swp.swept_level:
-            ext = min(prev_ob.low, swp_bar.low)
-            return CisdSetup(
-                direction="BULL",
-                sweep_idx=swp.idx,
-                sw_idx=swp.sw_idx,
-                swept_level=swp.swept_level,
-                swept_swing_time=swept_time,
-                sweep_time=swp.timestamp,
-                ob_idx=swp.idx - 1,
-                ob_time=prev_ob.timestamp,
-                cisd_idx=swp.idx,
-                cisd_time=swp_bar.timestamp,
-                cisd_level=prev_lvl,
-                sweep_extreme=ext,
-                ob_bottom=ext,
-                ob_top=prev_lvl,
-            )
-
-    ob_idx = swp.idx
-    cisd_level = _ob_cisd_level(swp_bar, "BULL", p.cisd_level_mode)
-    end_c = min(n - 1, swp.idx + p.cisd_window_bars)
-    running_ext = swp_bar.low
-    for c_idx in range(swp.idx + 1, end_c + 1):
+    running_ext = min(bars[m].low for m in range(ob_idx, swp.idx + 1))
+    for c_idx in range(start_c, end_c + 1):
         cb = bars[c_idx]
         if cb.low < running_ext:
             running_ext = cb.low
         atr_c = float(atrs[c_idx]) if c_idx < len(atrs) and atrs[c_idx] > 0 else (cb.high - cb.low)
-        if cb.close < swp.swept_level - p.sweep_max_overshoot_atr * atr_c:
+        if c_idx > swp.idx and cb.close < swp.swept_level - p.sweep_max_overshoot_atr * atr_c:
             return None
-        if cb.close > cisd_level and cb.close > swp.swept_level:
+        if cb.close > cb.open and cb.close > cisd_level and cb.close > swp.swept_level:
+            if running_ext >= cisd_level:
+                return None
             return CisdSetup(
                 direction="BULL",
                 sweep_idx=swp.idx,
@@ -420,7 +432,7 @@ def cisd_confirm_for_sweep(
                 swept_swing_time=swept_time,
                 sweep_time=swp.timestamp,
                 ob_idx=ob_idx,
-                ob_time=swp_bar.timestamp,
+                ob_time=ob_bar.timestamp,
                 cisd_idx=c_idx,
                 cisd_time=cb.timestamp,
                 cisd_level=cisd_level,
@@ -429,6 +441,22 @@ def cisd_confirm_for_sweep(
                 ob_top=cisd_level,
             )
     return None
+
+
+def cisd_is_pre_retest_exhausted(
+    bar: OHLCVBar,
+    setup: CisdSetup,
+    atr_bar: float,
+    p: SweepCisdRetestParams,
+) -> bool:
+    """Fiyat henüz retest yapmadan hedefe/uzağa kaçtıysa (tükenmiş itki) True döndürür."""
+    eff_atr = atr_bar if atr_bar > 0 else abs(setup.ob_top - setup.ob_bottom)
+    max_run = p.max_pre_retest_run_atr * eff_atr
+    if max_run <= 0:
+        return False
+    if setup.direction == "BEAR":
+        return (setup.cisd_level - bar.low) > max_run
+    return (bar.high - setup.cisd_level) > max_run
 
 
 def cisd_find_external_target(
@@ -455,7 +483,6 @@ def cisd_find_external_target(
         if sw.confirmed_idx > at_idx or (at_idx - sw.idx) > p.target_lookback_bars:
             continue
         if direction == "BEAR" and sw.kind == "L" and sw.price < entry_price:
-            # sw.idx + 1 .. at_idx arasında hiçbir fitil bu dibi süpürmemiş olmalı
             if any(bars[m].low < sw.price for m in range(sw.idx + 1, at_idx + 1)):
                 continue
             tp_px = sw.price - tp_buf
@@ -472,7 +499,6 @@ def cisd_find_external_target(
 
     if not cands:
         return None
-    # Eşiği geçen en yakın (en ulaşılabilir) dış likidite havuzunu seç
     return min(cands, key=lambda t: t.rr)
 
 
@@ -483,8 +509,8 @@ def cisd_find_bos_protected_trail(
     at_idx: int,
 ) -> tuple[int, float, float] | None:
     """
-    CISD sonrasında birikim aralığının ana taban/tavan swing'ini gövdeyle kıran ilk BOS
-    impuls mumunu ve onun korunan ters fitilini (Protected High / Low — 2. mor ışın) döndürür:
+    CISD sonrasında son 24 mumluk birikim aralığının ana taban/tavan swing'ini gövdeyle kıran
+    ilk BOS impuls mumunu ve onun korunan ters fitilini (Protected High / Low — 2. mor ışın) döndürür:
     (bos_bar_idx, broken_internal_swing_price, protected_wick_price).
     """
     want_opp = "L" if setup.direction == "BEAR" else "H"
@@ -495,7 +521,6 @@ def cisd_find_bos_protected_trail(
         and s.confirmed_idx <= setup.cisd_idx
         and (setup.cisd_idx - s.idx) <= 24
     ]
-    # Son 24 mumluk birikim bandının henüz kırılmamış ana tabanı (BEAR için min) / tavanı (BULL için max)
     valid_int: list[CisdSwing] = []
     for s in internal_cands:
         if setup.direction == "BEAR":
@@ -565,13 +590,27 @@ def cisd_find_active_setup(
             continue
         if (last_idx - st.cisd_idx) > max_age_after_cisd:
             continue
-        # CISD sonrası sweep ekstremi aşılırsa kurulum geçersizleşir (SL patlamış demektir)
-        invalid = any(
-            (bars[m].high > st.sweep_extreme)
-            if st.direction == "BEAR"
-            else (bars[m].low < st.sweep_extreme)
-            for m in range(st.cisd_idx + 1, n)
-        )
+        # CISD mumunun kendisinde tükenme (ör. tek mumda zaten 3 ATR çakılma) kontrolü
+        if p.entry_mode == "retest" and cisd_is_pre_retest_exhausted(
+            bars[st.cisd_idx], st, float(atrs[st.cisd_idx]), p
+        ):
+            continue
+        # CISD sonrası sweep ekstremi aşılırsa kurulum geçersizleşir
+        invalid = False
+        touched_yet = False
+        for m in range(st.cisd_idx + 1, n):
+            bm = bars[m]
+            if (st.direction == "BEAR" and bm.high > st.sweep_extreme) or (
+                st.direction == "BULL" and bm.low < st.sweep_extreme
+            ):
+                invalid = True
+                break
+            if p.entry_mode == "retest" and m < last_idx:
+                if _bar_touched_ob(bm, st, p.zone_pad_atr * float(atrs[m])):
+                    touched_yet = True
+                elif not touched_yet and cisd_is_pre_retest_exhausted(bm, st, float(atrs[m]), p):
+                    invalid = True
+                    break
         if invalid:
             continue
         confirmed_setups.append(st)
@@ -586,6 +625,7 @@ def _build_cisd_overlays(
     strategy_id: str,
     bars: Sequence[OHLCVBar],
     atrs: Sequence[float],
+    sma_vals: Sequence[float | None],
     p: SweepCisdRetestParams,
     sw_list: Sequence[CisdSwing],
     sweeps: Sequence[CisdSweep],
@@ -593,7 +633,7 @@ def _build_cisd_overlays(
     liq_target: CisdLiquidityTarget | None,
     bos_trail: tuple[int, float, float] | None,
 ) -> dict[str, Any]:
-    """Canlı Kokpit ve Backtest için stratejiye özgü 3 ışın + CISD OB görsel katmanlarını üretir."""
+    """Canlı Kokpit ve Backtest için stratejiye özgü 3 mor ışın + CISD OB görsel katmanlarını üretir."""
     out = empty_overlays(strategy_id)
     if not bars:
         return out
@@ -610,7 +650,24 @@ def _build_cisd_overlays(
         for s in sw_list[-24:]
     ]
 
-    # Aktif kurulum yoksa bile grafikte yakın bağlam için son onaylı (henüz bozulmamış) kurulumu 12 mum göster
+    if p.trend_sma_period > 0 and sma_vals:
+        pts = [
+            {"time": int(bars[idx].timestamp.timestamp()), "value": round(float(val), 6)}
+            for idx, val in enumerate(sma_vals)
+            if val is not None
+        ]
+        if len(pts) >= 2:
+            out["indicator_lines"].append(
+                {
+                    "id": f"cisd_sma_{p.trend_sma_period}",
+                    "label": f"Trend SMA({p.trend_sma_period})",
+                    "color": "#38bdf8",
+                    "lineWidth": 1,
+                    "points": pts,
+                }
+            )
+
+    # Aktif kurulum yoksa bile grafikte yakın bağlam için son onaylı (bozulmamış) kurulumu göster
     display_setup = setup
     if display_setup is None and sweeps:
         sw_by_key = {(s.idx, s.kind): s for s in sw_list}
@@ -636,9 +693,8 @@ def _build_cisd_overlays(
         swept_t = int(st.swept_swing_time.timestamp())
         swp_t = int(st.sweep_time.timestamp())
         ob_t = int(st.ob_time.timestamp())
-        cisd_t = int(st.cisd_time.timestamp())
 
-        # 1. Üst/Alt Sweep Işını (BSL Sweep / SSL Sweep)
+        # 1A. Süpürülen Swing Bağlantı Çizgisi (Swept Swing -> Sweep Mumu)
         out["liquidity"].append(
             {
                 "kind": "liquidity",
@@ -649,11 +705,29 @@ def _build_cisd_overlays(
                 "swept": True,
                 "label": "SSL Sweep" if st.direction == "BULL" else "BSL Sweep",
                 "role": "primary",
-                "color": "#c084fc",
+                "color": "#f59e0b",
                 "line_style": "dashed",
-                "line_width": 1.6,
+                "line_width": 1.5,
             }
         )
+
+        # 1B. 1. Mor Işın — Sweep Fitil Ekstremi (Yapısal SL Referansı: Sweep Mumu -> Güncel Mum)
+        if last_t > swp_t:
+            out["liquidity"].append(
+                {
+                    "kind": "liquidity",
+                    "direction": dir_str,
+                    "start_time": swp_t,
+                    "end_time": last_t,
+                    "price": round(float(st.sweep_extreme), 6),
+                    "swept": False,
+                    "label": "Sweep Dip (SL Ref)" if st.direction == "BULL" else "Sweep Tepe (SL Ref)",
+                    "role": "primary",
+                    "color": "#d946ef",
+                    "line_style": "solid",
+                    "line_width": 1.4,
+                }
+            )
 
         # 2. CISD Order Block Kutusu ([cisd_level, sweep_extreme])
         out["obs"].append(
@@ -674,13 +748,13 @@ def _build_cisd_overlays(
             }
         )
 
-        # 3. CISD Kırılım & Giriş Eşiği Çizgisi
+        # 3. CISD Kırılım & Giriş Eşiği Işını (ob_t -> last_t boyunca net görünür!)
         out["bos_choch"].append(
             {
                 "kind": "choch",
                 "direction": dir_str,
                 "start_time": ob_t,
-                "end_time": cisd_t if cisd_t > ob_t else last_t,
+                "end_time": last_t,
                 "price": round(float(st.cisd_level), 6),
                 "label": "CISD+" if st.direction == "BULL" else "CISD-",
                 "role": "primary",
@@ -690,7 +764,7 @@ def _build_cisd_overlays(
             }
         )
 
-        # 4. BOS Sonrası Korunan Tepe/Dip Işını (Grafikteki 2. Mor Işın: Trail SL)
+        # 4. 2. Mor Işın — BOS Sonrası Korunan Tepe/Dip Işını (Trail SL)
         eff_trail = bos_trail or cisd_find_bos_protected_trail(bars, sw_list, st, last_idx)
         if eff_trail is not None:
             bos_b_idx, _brk_px, prot_px = eff_trail
@@ -703,14 +777,14 @@ def _build_cisd_overlays(
                     "end_time": last_t,
                     "price": round(float(prot_px), 6),
                     "label": "Trail SL (BOS)",
-                    "role": "context",
-                    "color": "#a855f7",
+                    "role": "primary",
+                    "color": "#c084fc",
                     "line_style": "dashed",
-                    "line_width": 1.5,
+                    "line_width": 1.6,
                 }
             )
 
-        # 5. Dış Likidite Hedefi Işını (Grafikteki 3. Mor Işın: Hedef SSL / BSL)
+        # 5. 3. Mor Işın — Dış Likidite Hedefi Işını (Hedef SSL / BSL)
         eff_target = liq_target
         if eff_target is None and p.target_mode == "liquidity":
             atr_now = float(atrs[last_idx]) if atrs else 0.0
@@ -787,13 +861,26 @@ def _build_cisd_overlays(
                 }
             )
 
-    out["layers_meta"] = [
+    meta = [
         make_layer_meta("ob", "CISD OB", default_visible=True, color="rose", count=len(out["obs"])),
         make_layer_meta("bos", "CISD & Trail", default_visible=True, color="blue", count=len(out["bos_choch"])),
         make_layer_meta("liquidity", "Sweep & Hedef DOL", default_visible=True, color="purple", count=len(out["liquidity"])),
         make_layer_meta("markers", "SWEEP Oku", default_visible=True, color="emerald", count=len(out["markers"])),
-        make_layer_meta("swings", f"Swing k={p.swing_k}", default_visible=False, color="amber", count=len(out["swings"])),
     ]
+    if p.trend_sma_period > 0:
+        meta.append(
+            make_layer_meta(
+                "indicators",
+                f"SMA({p.trend_sma_period})",
+                default_visible=False,
+                color="sky",
+                count=len(out["indicator_lines"]),
+            )
+        )
+    meta.append(
+        make_layer_meta("swings", f"Swing k={p.swing_k}", default_visible=False, color="amber", count=len(out["swings"]))
+    )
+    out["layers_meta"] = meta
     return out
 
 
@@ -801,7 +888,7 @@ class SweepCisdRetestStrategy(BaseStrategy):
     id = "sweep_cisd_retest"
     name = "Sweep + CISD Retest"
     description = (
-        "İç likidite süpürmesi (BSL/SSL Sweep) ardından süpürme mumunun ters yönde gövdeyle "
+        "İç likidite süpürmesi (BSL/SSL Sweep) ardından teslimat mumunun ters yönde gövdeyle "
         "kırılması (CISD / Order Block onayı), OB eşiğine ilk retest girişi ve dış likidite (SSL/BSL) hedefi."
     )
     category = "SMC Dönüş"
@@ -814,8 +901,9 @@ class SweepCisdRetestStrategy(BaseStrategy):
         p: SweepCisdRetestParams = self.parse_params(ctx.params)  # type: ignore[assignment]
         bars = ctx.bars
         n = len(bars)
+        min_req = max(40, p.trend_sma_period)
 
-        if n < 40:
+        if n < min_req:
             return StrategyDecision(
                 strategy_id=self.id,
                 strategy_name=self.name,
@@ -823,12 +911,14 @@ class SweepCisdRetestStrategy(BaseStrategy):
                 timeframe=ctx.timeframe,
                 score=0,
                 stage_code="NO_DATA",
-                reason=f"En az 40 kapanmış mum gerekli (mevcut {n})",
-                checklist=[{"step": "Veri Yeterliliği", "ok": False, "detail": f"{n}/40 mum"}],
+                reason=f"En az {min_req} kapanmış mum gerekli (mevcut {n})",
+                checklist=[{"step": "Veri Yeterliliği", "ok": False, "detail": f"{n}/{min_req} mum"}],
             )
 
         atrs = calculate_atr(bars, period=14)
+        sma_vals = cisd_rolling_sma(bars, p.trend_sma_period) if p.trend_sma_period > 0 else [None] * n
         atr_now = float(atrs[-1]) if atrs else 0.0
+        sma_now = sma_vals[-1]
         last_idx = n - 1
         last_bar = bars[last_idx]
         live = ctx.live_price if ctx.live_price > 0 else last_bar.close
@@ -839,7 +929,7 @@ class SweepCisdRetestStrategy(BaseStrategy):
 
         if setup is None:
             overlays = _build_cisd_overlays(
-                self.id, bars, atrs, p, sw_list, sweeps, None, None, None
+                self.id, bars, atrs, sma_vals, p, sw_list, sweeps, None, None, None
             )
             return StrategyDecision(
                 strategy_id=self.id,
@@ -870,7 +960,19 @@ class SweepCisdRetestStrategy(BaseStrategy):
         direction = Direction.BUY if setup.direction == "BULL" else Direction.SELL
         pad_now = p.zone_pad_atr * atr_now
 
+        # Trend SMA uyumu (0 ise her zaman açık)
+        trend_ok = True
+        trend_detail = "Kapalı (tüm yönler)"
+        if p.trend_sma_period > 0 and sma_now is not None:
+            if direction == Direction.BUY:
+                trend_ok = last_bar.close >= sma_now
+                trend_detail = f"Kapanış {last_bar.close:.5g} {'>=' if trend_ok else '<'} SMA({p.trend_sma_period}) {sma_now:.5g}"
+            else:
+                trend_ok = last_bar.close <= sma_now
+                trend_detail = f"Kapanış {last_bar.close:.5g} {'<=' if trend_ok else '>'} SMA({p.trend_sma_period}) {sma_now:.5g}"
+
         # Giriş tetiği kontrolü (retest veya cisd_confirm)
+        first_retest_idx: int | None = None
         if p.entry_mode == "cisd_confirm":
             trigger_ok = last_idx == setup.cisd_idx
             trigger_detail = (
@@ -883,10 +985,15 @@ class SweepCisdRetestStrategy(BaseStrategy):
                 trigger_ok = False
                 trigger_detail = f"OB eşiği ({setup.cisd_level:.5g}) retest bekleniyor"
             else:
-                prior_touched = any(
-                    _bar_touched_ob(bars[m], setup, p.zone_pad_atr * float(atrs[m]))
-                    for m in range(setup.cisd_idx + 1, last_idx)
+                first_retest_idx = next(
+                    (
+                        m
+                        for m in range(setup.cisd_idx + 1, last_idx)
+                        if _bar_touched_ob(bars[m], setup, p.zone_pad_atr * float(atrs[m]))
+                    ),
+                    None,
                 )
+                prior_touched = first_retest_idx is not None
                 if prior_touched:
                     trigger_ok = False
                     trigger_detail = "İlk OB retesti önceki mumda tamamlandı"
@@ -918,18 +1025,26 @@ class SweepCisdRetestStrategy(BaseStrategy):
             if setup.direction == "BULL"
             else setup.sweep_extreme + p.sl_buffer_atr * atr_now
         )
+        if trigger_ok:
+            ref_for_target = live
+        elif first_retest_idx is not None:
+            ref_for_target = bars[first_retest_idx].close
+        else:
+            ref_for_target = setup.cisd_level
         valid_sl_side = (sl < live) if direction == Direction.BUY else (sl > live)
+        ref_sl_ok = (sl < ref_for_target) if direction == Direction.BUY else (sl > ref_for_target)
         risk_dist = abs(live - sl) if valid_sl_side else 0.0
+        plan_risk_dist = abs(ref_for_target - sl) if ref_sl_ok else 0.0
         liq_target = (
             cisd_find_external_target(
-                bars, sw_list, setup.direction, live, risk_dist, atr_now, last_idx, p
+                bars, sw_list, setup.direction, ref_for_target, plan_risk_dist, atr_now, last_idx, p
             )
-            if risk_dist > 0
+            if plan_risk_dist > 0
             else None
         )
         bos_trail = cisd_find_bos_protected_trail(bars, sw_list, setup, last_idx)
         overlays = _build_cisd_overlays(
-            self.id, bars, atrs, p, sw_list, sweeps, setup, liq_target, bos_trail
+            self.id, bars, atrs, sma_vals, p, sw_list, sweeps, setup, liq_target, bos_trail
         )
 
         checklist: list[dict[str, Any]] = [
@@ -943,14 +1058,53 @@ class SweepCisdRetestStrategy(BaseStrategy):
                 "ok": True,
                 "detail": f"CISD @ {setup.cisd_level:.5g} (+{setup.cisd_idx - setup.sweep_idx} mum)",
             },
+        ]
+        if p.trend_sma_period > 0:
+            checklist.append(
+                {
+                    "step": f"Trend Filtresi (SMA {p.trend_sma_period})",
+                    "ok": trend_ok,
+                    "detail": trend_detail,
+                }
+            )
+        checklist.append(
             {
                 "step": f"3. Giriş Tetiği ({p.entry_mode})",
                 "ok": trigger_ok,
                 "detail": trigger_detail,
-            },
-        ]
+            }
+        )
+
+        if not trend_ok:
+            bd_trend = {"sweep": CISD_WEIGHTS["sweep"], "cisd_ob": 15}
+            return StrategyDecision(
+                strategy_id=self.id,
+                strategy_name=self.name,
+                symbol=ctx.symbol,
+                timeframe=ctx.timeframe,
+                setup=Direction.NONE,
+                score=sum(bd_trend.values()),
+                stage_code="TREND_FILTER",
+                reason=f"Trend SMA({p.trend_sma_period}) ters yönde ({trend_detail})",
+                stop_loss=sl if valid_sl_side else None,
+                atr14=atr_now,
+                bar_time=last_bar.timestamp,
+                zone_top=setup.ob_top,
+                zone_bottom=setup.ob_bottom,
+                score_breakdown=bd_trend,
+                checklist=checklist,
+                overlays=overlays,
+            )
 
         if not trigger_ok:
+            if liq_target is not None:
+                checklist.append(
+                    {
+                        "step": "Beklenen Dış Likidite Hedefi (DOL)",
+                        "ok": True,
+                        "detail": f"Hedef {liq_target.kind} @ {liq_target.swing_price:.5g} (~{liq_target.rr:.2f}R)",
+                    }
+                )
             bd_wait = {"sweep": CISD_WEIGHTS["sweep"], "cisd_ob": CISD_WEIGHTS["cisd_ob"]}
             return StrategyDecision(
                 strategy_id=self.id,
@@ -1073,15 +1227,21 @@ class SweepCisdRetestStrategy(BaseStrategy):
         if isinstance(decision.overlays, dict) and decision.overlays.get("layers_meta"):
             return dict(decision.overlays)
         p: SweepCisdRetestParams = self.parse_params(ctx.params)  # type: ignore[assignment]
-        if len(ctx.bars) < 40:
+        min_req = max(40, p.trend_sma_period)
+        if len(ctx.bars) < min_req:
             out = empty_overlays(self.id)
-            out["layers_meta"] = [
+            meta = [
                 make_layer_meta("ob", "CISD OB", default_visible=True, color="rose", count=0),
                 make_layer_meta("bos", "CISD & Trail", default_visible=True, color="blue", count=0),
                 make_layer_meta("liquidity", "Sweep & Hedef DOL", default_visible=True, color="purple", count=0),
                 make_layer_meta("markers", "SWEEP Oku", default_visible=True, color="emerald", count=0),
-                make_layer_meta("swings", f"Swing k={p.swing_k}", default_visible=False, color="amber", count=0),
             ]
+            if p.trend_sma_period > 0:
+                meta.append(
+                    make_layer_meta("indicators", f"SMA({p.trend_sma_period})", default_visible=False, color="sky", count=0)
+                )
+            meta.append(make_layer_meta("swings", f"Swing k={p.swing_k}", default_visible=False, color="amber", count=0))
+            out["layers_meta"] = meta
             return out
         dec = self.evaluate(ctx)
         return dict(dec.overlays) if isinstance(dec.overlays, dict) else empty_overlays(self.id)

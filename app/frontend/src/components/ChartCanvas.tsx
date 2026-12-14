@@ -31,10 +31,12 @@ export interface LayerVisibility {
   liquidity: boolean;
   indicators?: boolean;
   markers?: boolean;
+  rrBox?: boolean;
 }
 
 interface Props {
   chartKey: string;
+  strategyId?: string | null;
   bars: BarData[];
   overlays?: SmcOverlays | null;
   layers: LayerVisibility;
@@ -54,6 +56,7 @@ interface Props {
 
 export const ChartCanvas: React.FC<Props> = ({
   chartKey,
+  strategyId = null,
   bars,
   overlays,
   layers,
@@ -131,14 +134,16 @@ export const ChartCanvas: React.FC<Props> = ({
     });
 
     const primitive = new SmcVisualPrimitive({
+      strategyId: null,
       overlays: null,
-      layers: { fvg: true, ob: true, bos: true, liquidity: true },
+      layers: { fvg: true, ob: true, bos: true, liquidity: true, rrBox: true },
       setup: null,
       openPositions: [],
       selectedTrade: null,
       allTrades: [],
       showAllTrades: true,
       digits,
+      barTimes: [],
       lastBarTime: null,
       barIntervalSec: 900,
     });
@@ -246,13 +251,17 @@ export const ChartCanvas: React.FC<Props> = ({
     barStepRef.current = barStep;
 
     // Canvas Primitive durumunu güncelle (Dolgulu FVG/OB, BOS/CHoCH, Kurulum POI, R:R Kutusu)
+    const barTimes = sorted.map((b) => b.time);
+    const showRR = layers.rrBox !== false;
     primitive.updateState({
+      strategyId: strategyId ?? overlays?.strategy_id ?? null,
       overlays: overlays ?? null,
       layers: {
         fvg: layers.fvg,
         ob: layers.ob,
         bos: layers.bos,
         liquidity: layers.liquidity,
+        rrBox: showRR,
       },
       setup: setupHighlight,
       openPositions,
@@ -260,6 +269,7 @@ export const ChartCanvas: React.FC<Props> = ({
       allTrades: backtestTrades,
       showAllTrades,
       digits,
+      barTimes,
       lastBarTime: lastBar?.time ?? null,
       barIntervalSec: barStep,
     });
@@ -342,12 +352,20 @@ export const ChartCanvas: React.FC<Props> = ({
       addAxisLine(selectedTrade.entry_price, 'rgba(96, 165, 250, 0.65)', `GİRİŞ #${selectedTrade.id}`, LineStyle.Dotted);
       addAxisLine(selectedTrade.stop_loss, 'rgba(244, 63, 94, 0.65)', 'SL', LineStyle.Dotted);
       addAxisLine(selectedTrade.take_profit, 'rgba(16, 185, 129, 0.65)', 'TP', LineStyle.Dotted);
-    } else if (setupHighlight?.sl && setupHighlight?.tp1) {
-      if (setupHighlight.entry) {
-        addAxisLine(setupHighlight.entry, 'rgba(96, 165, 250, 0.65)', 'Giriş', LineStyle.Dotted);
+    } else if (showRR) {
+      const activeOpen =
+        openPositions.find((p) => strategyId && p.strategy_id === strategyId) || openPositions[0];
+      if (activeOpen) {
+        addAxisLine(activeOpen.entry_price, 'rgba(96, 165, 250, 0.65)', `AÇIK #${activeOpen.id}`, LineStyle.Dotted);
+        addAxisLine(activeOpen.stop_loss, 'rgba(244, 63, 94, 0.65)', 'Açık SL', LineStyle.Dashed);
+        addAxisLine(activeOpen.take_profit, 'rgba(16, 185, 129, 0.65)', 'Açık TP', LineStyle.Dashed);
+      } else if (setupHighlight?.sl && setupHighlight?.tp1) {
+        if (setupHighlight.entry) {
+          addAxisLine(setupHighlight.entry, 'rgba(96, 165, 250, 0.65)', 'Giriş', LineStyle.Dotted);
+        }
+        addAxisLine(setupHighlight.sl, 'rgba(244, 63, 94, 0.65)', 'Kurulum SL', LineStyle.Dashed);
+        addAxisLine(setupHighlight.tp1, 'rgba(16, 185, 129, 0.65)', 'Kurulum TP1', LineStyle.Dashed);
       }
-      addAxisLine(setupHighlight.sl, 'rgba(244, 63, 94, 0.65)', 'Kurulum SL', LineStyle.Dashed);
-      addAxisLine(setupHighlight.tp1, 'rgba(16, 185, 129, 0.65)', 'Kurulum TP1', LineStyle.Dashed);
     }
 
     // Yeni grafik anahtarında autoScale + sağ tarafı gösteren rahat pencere
@@ -372,6 +390,7 @@ export const ChartCanvas: React.FC<Props> = ({
     }
   }, [
     chartKey,
+    strategyId,
     bars,
     overlays,
     layers,
@@ -492,22 +511,32 @@ export const ChartCanvas: React.FC<Props> = ({
         {layers.bos && (
           <span className="inline-flex items-center gap-1">
             <span className="h-0.5 w-3 border-t border-dashed border-emerald-400" />
-            BOS/CHoCH
+            BOS/CISD
           </span>
         )}
-        {setupHighlight && (setupHighlight.zoneTop != null || setupHighlight.sl != null) && (
-          <span className="inline-flex items-center gap-1 text-amber-300">
-            <span className="h-2.5 w-2.5 rounded-xs border border-amber-400 bg-amber-400/25" />
-            Kurulum POI
+        {layers.liquidity && (
+          <span className="inline-flex items-center gap-1">
+            <span className="h-0.5 w-3 border-t border-dashed border-purple-400" />
+            Likidite
           </span>
         )}
-        {overlays?.indicator_lines?.map((ln) => (
-          <span key={ln.id} className="inline-flex items-center gap-1" style={{ color: ln.color }}>
-            <span className="h-0.5 w-3" style={{ backgroundColor: ln.color }} />
-            {ln.label}
-          </span>
-        ))}
-        {(selectedTrade || openPositions.length > 0 || setupHighlight?.tp1 != null) && (
+        {setupHighlight &&
+          !overlays?.suppress_setup_zone_box &&
+          (setupHighlight.zoneTop != null || setupHighlight.sl != null) && (
+            <span className="inline-flex items-center gap-1 text-amber-300">
+              <span className="h-2.5 w-2.5 rounded-xs border border-amber-400 bg-amber-400/25" />
+              Kurulum POI
+            </span>
+          )}
+        {layers.indicators !== false &&
+          overlays?.indicator_lines?.map((ln) => (
+            <span key={ln.id} className="inline-flex items-center gap-1" style={{ color: ln.color }}>
+              <span className="h-0.5 w-3" style={{ backgroundColor: ln.color }} />
+              {ln.label}
+            </span>
+          ))}
+        {(selectedTrade ||
+          (layers.rrBox !== false && (openPositions.length > 0 || setupHighlight?.tp1 != null))) && (
           <span className="inline-flex items-center gap-1 text-emerald-300">
             <span className="h-2.5 w-2.5 rounded-xs border border-emerald-400 bg-emerald-500/25" />
             TP /

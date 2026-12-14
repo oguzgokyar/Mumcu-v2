@@ -12,6 +12,7 @@ import type {
   ISeriesPrimitive,
   ISeriesPrimitivePaneRenderer,
   ISeriesPrimitivePaneView,
+  Logical,
   SeriesAttachedParameter,
   Time,
 } from 'lightweight-charts';
@@ -33,9 +34,11 @@ export interface PrimitiveLayers {
   ob: boolean;
   bos: boolean;
   liquidity: boolean;
+  rrBox?: boolean;
 }
 
 export interface SmcPrimitiveState {
+  strategyId?: string | null;
   overlays: SmcOverlays | null;
   layers: PrimitiveLayers;
   setup: SetupHighlight | null;
@@ -44,6 +47,7 @@ export interface SmcPrimitiveState {
   allTrades: BacktestTrade[];
   showAllTrades: boolean;
   digits: number;
+  barTimes: number[];
   lastBarTime: number | null;
   barIntervalSec: number;
 }
@@ -100,19 +104,79 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
       const W = mediaSize.width;
       const H = mediaSize.height;
 
-      const xOf = (t: number): number | null => {
-        const c = ts.timeToCoordinate(t as Time);
+      const barTimes = st.barTimes || [];
+      const barCount = barTimes.length;
+      const stepSec = Math.max(60, st.barIntervalSec || 900);
+
+      // Herhangi bir saniye hassasiyetli epoch zamanını (örn. otopilot giriş saniyesi) gerçek mum indeksine oturtur
+      const logicalAtEpoch = (epochSec: number): number | null => {
+        if (barCount === 0 || !Number.isFinite(epochSec)) return null;
+        const firstT = barTimes[0];
+        const lastT = barTimes[barCount - 1];
+        if (epochSec < firstT) {
+          const barsBefore = (firstT - epochSec) / stepSec;
+          // Yüklü veri penceresinden çok kopuk (ör. farklı yıl/ay CSV) zamanları zorla çizme
+          if (barsBefore > 600) return null;
+          return Math.max(-20, -barsBefore);
+        }
+        if (epochSec >= lastT) {
+          const barsAfter = (epochSec - lastT) / stepSec;
+          // Mevcut canlı mumun içindeki saniyeler (0 <= barsAfter < 1) doğrudan son muma (barCount - 1) oturur
+          if (barsAfter < 1) return barCount - 1;
+          // Çok ileri tarihli (eski bir CSV incelenirken bugünkü açık işlem) zamanları zorla çizme
+          if (barsAfter > 16) return null;
+          return barCount - 1 + barsAfter;
+        }
+        // İkili arama: barTimes[idx] <= epochSec olan en büyük mum indeksi
+        let lo = 0;
+        let hi = barCount - 1;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          if (barTimes[mid] <= epochSec) lo = mid;
+          else hi = mid - 1;
+        }
+        return lo;
+      };
+
+      const xOfLogical = (logicalIdx: number): number | null => {
+        const c = ts.logicalToCoordinate(logicalIdx as Logical);
         return c === null ? null : Number(c);
+      };
+
+      const xOf = (t: number): number | null => {
+        const direct = ts.timeToCoordinate(t as Time);
+        if (direct !== null) return Number(direct);
+        const lIdx = logicalAtEpoch(t);
+        return lIdx !== null ? xOfLogical(lIdx) : null;
       };
       const yOf = (p: number): number | null => {
         const c = s.priceToCoordinate(p);
         return c === null ? null : Number(c);
       };
 
+      // Ekran dışına kaydırıldığında ekrana yapışmayan, mumlarla birlikte doğal kayan X aralığı
+      const clampSpanPx = (
+        x1Raw: number | null,
+        x2Raw: number | null,
+        minWidthPx = 18
+      ): [number, number] | null => {
+        if (x1Raw === null || x2Raw === null) return null;
+        const left = Math.min(x1Raw, x2Raw);
+        const right = Math.max(x1Raw, x2Raw);
+        if (right < 0 || left > W) return null;
+        const clampedLeft = Math.max(0, left);
+        const clampedRight = Math.min(W - 4, Math.max(clampedLeft + minWidthPx, right));
+        if (clampedRight <= clampedLeft) return null;
+        return [clampedLeft, clampedRight];
+      };
+
       // Görünür pencereden taşan kutular için güvenli x aralığı
       const clampX = (t1: number, t2: number): [number, number] | null => {
         const x1 = xOf(t1);
         const x2 = xOf(t2);
+        if (x1 !== null && x2 !== null) {
+          return clampSpanPx(x1, x2, 12);
+        }
         if (x1 === null && x2 === null) return null;
         const left = x1 !== null ? x1 : -20;
         const right = x2 !== null ? x2 : W;
@@ -259,14 +323,24 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
 
             if (!ob.mitigated && x2 - x1 > 28) {
               if (isPrimary) {
+                const pillBorder =
+                  ob.border_color ??
+                  (isBull ? 'rgba(34, 211, 238, 0.85)' : 'rgba(251, 146, 60, 0.85)');
+                const pillText = ob.border_color
+                  ? isBull
+                    ? '#86efac'
+                    : '#fda4af'
+                  : isBull
+                    ? '#67e8f9'
+                    : '#fdba74';
                 drawPill(
                   ctx,
                   ob.label,
                   x2 - 4,
                   top + Math.min(10, height / 2),
                   'rgba(15, 23, 42, 0.9)',
-                  isBull ? '#67e8f9' : '#fdba74',
-                  isBull ? 'rgba(34, 211, 238, 0.85)' : 'rgba(251, 146, 60, 0.85)',
+                  pillText,
+                  pillBorder,
                   'right'
                 );
               } else {
@@ -378,11 +452,31 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
         }
       }
 
-      // 2. CANLI STRATEJİ KURULUMU (POI Bölgesi + R:R Kutusu)
-      if (st.setup && st.lastBarTime) {
-        const lastX = xOf(st.lastBarTime);
-        const rightEdge = lastX !== null ? Math.min(W - 8, lastX + 95) : W - 8;
-        const leftEdge = lastX !== null ? Math.max(12, lastX - 160) : W - 220;
+      // 2. CANLI STRATEJİ KURULUMU (POI Bölgesi + R:R Kutusu — mum zamanına bağlı, ekrana yapışmaz!)
+      const showRRBoxes = st.layers.rrBox !== false;
+      const hasMatchingOpenPosition =
+        st.openPositions.length > 0 &&
+        st.setup != null &&
+        st.openPositions.some(
+          (pos) =>
+            (st.strategyId && pos.strategy_id === st.strategyId) ||
+            (st.setup?.direction !== 'NONE' && pos.direction === st.setup?.direction)
+        );
+
+      if (st.setup && barCount > 0) {
+        const lastIdx = barCount - 1;
+
+        // Primary OB veya FVG başlangıç mumunu bul (varsa kutuyu oradan başlat)
+        let primaryStartIdx = Math.max(0, lastIdx - 3);
+        const primOb = st.overlays?.obs?.find((o) => o.role === 'primary');
+        const primFvg = st.overlays?.fvgs?.find((f) => f.role === 'primary');
+        const zoneStartEpoch = primOb?.start_time ?? primFvg?.start_time ?? null;
+        if (zoneStartEpoch != null) {
+          const zIdx = logicalAtEpoch(zoneStartEpoch);
+          if (zIdx !== null) {
+            primaryStartIdx = Math.max(Math.max(0, lastIdx - 16), Math.floor(zIdx));
+          }
+        }
 
         // 2A. Stratejinin beklediği/kullandığı Kurulum Bölgesi (POI)
         // Strateji kendi primary FVG/OB kutusunu çiziyorsa (suppress_setup_zone_box) ikinci kutuyu bindirme
@@ -391,9 +485,15 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
           st.setup.zoneTop != null &&
           st.setup.zoneBottom != null
         ) {
+          const poiSpan = clampSpanPx(
+            xOfLogical(Math.max(0, lastIdx - 16)),
+            xOfLogical(lastIdx + 6),
+            24
+          );
           const yT = yOf(st.setup.zoneTop);
           const yB = yOf(st.setup.zoneBottom);
-          if (yT !== null && yB !== null) {
+          if (poiSpan && yT !== null && yB !== null) {
+            const [leftEdge, rightEdge] = poiSpan;
             const top = Math.min(yT, yB);
             const h = Math.max(4, Math.abs(yB - yT));
             const isWait = st.setup.direction === 'NONE';
@@ -421,35 +521,54 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
           }
         }
 
-        // 2B. Stratejinin R:R Kutusu (Entry + SL + TP1 varsa)
-        if (st.setup.entry != null && st.setup.sl != null && st.setup.tp1 != null) {
-          const boxLeft = lastX !== null ? Math.max(12, lastX - 28) : W - 150;
-          const boxRight = Math.min(W - 6, boxLeft + 115);
-          this._drawRRBox(
-            ctx,
-            boxLeft,
-            boxRight,
-            st.setup.entry,
-            st.setup.sl,
-            st.setup.tp1,
-            st.setup.direction === 'SELL' ? 'SELL' : 'BUY',
-            st.digits,
-            yOf,
-            'KURULUM'
+        // 2B. Stratejinin R:R Kutusu (Aynı kurulumdan zaten açık pozisyon varsa çift kutu çizme!)
+        if (
+          showRRBoxes &&
+          !hasMatchingOpenPosition &&
+          st.setup.entry != null &&
+          st.setup.sl != null &&
+          st.setup.tp1 != null
+        ) {
+          const rrSpan = clampSpanPx(
+            xOfLogical(primaryStartIdx),
+            xOfLogical(lastIdx + 6),
+            24
           );
+          if (rrSpan) {
+            this._drawRRBox(
+              ctx,
+              rrSpan[0],
+              rrSpan[1],
+              st.setup.entry,
+              st.setup.sl,
+              st.setup.tp1,
+              st.setup.direction === 'SELL' ? 'SELL' : 'BUY',
+              st.digits,
+              yOf,
+              'KURULUM'
+            );
+          }
         }
       }
 
-      // 3. AÇIK PAPER POZİSYONLAR (Canlı R:R Kutusu)
-      if (st.openPositions.length > 0 && st.lastBarTime) {
+      // 3. AÇIK PAPER POZİSYONLAR (Giriş mumuna mıhlanmış, zoom/scroll ile doğal hareket eden R:R Kutusu)
+      if (showRRBoxes && st.openPositions.length > 0 && barCount > 0) {
+        const lastIdx = barCount - 1;
         for (const pos of st.openPositions) {
           const entryEpoch = Math.floor(new Date(pos.entry_time).getTime() / 1000);
-          const x1 = xOf(entryEpoch) ?? Math.max(16, W - 200);
-          const x2 = xOf(st.lastBarTime) ?? W - 16;
+          const entryLogical = logicalAtEpoch(entryEpoch);
+          if (entryLogical === null) continue;
+          const endLogical = Math.max(Math.floor(entryLogical) + 4, lastIdx + 5);
+          const posSpan = clampSpanPx(
+            xOfLogical(Math.floor(entryLogical)),
+            xOfLogical(endLogical),
+            24
+          );
+          if (!posSpan) continue;
           this._drawRRBox(
             ctx,
-            Math.max(8, x1),
-            Math.min(W - 8, Math.max(x1 + 60, x2 + 30)),
+            posSpan[0],
+            posSpan[1],
             pos.entry_price,
             pos.stop_loss,
             pos.take_profit,

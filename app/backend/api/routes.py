@@ -270,8 +270,8 @@ async def market_live_view(
 
     price_basis = (
         "MID (ScoreCM)"
-        if used_source in ("biquote", "cache") and spec.provider == "biquote"
-        else ("LAST (Yahoo)" if used_source == "yahoo" or spec.provider == "yahoo" else "CSV")
+        if ("biquote" in used_source or used_source == "cache") and spec.provider == "biquote"
+        else ("LAST (Yahoo)" if "yahoo" in used_source or spec.provider == "yahoo" else "CSV")
     )
 
     market_context = {
