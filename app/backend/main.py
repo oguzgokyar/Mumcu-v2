@@ -157,7 +157,7 @@ def create_app(
         @app.get("/{full_path:path}")
         async def serve_spa(full_path: str):
             if full_path.startswith("api/") or full_path == "ws":
-                return {"detail": "Not found"}
+                return JSONResponse(status_code=404, content={"detail": "Not found"})
             candidate = FRONTEND_DIST / full_path
             if full_path and candidate.is_file():
                 return FileResponse(str(candidate))

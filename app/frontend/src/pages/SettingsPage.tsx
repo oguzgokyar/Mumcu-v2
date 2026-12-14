@@ -71,6 +71,14 @@ export function SettingsPage({ onUpdateDetected, onSettingsImported }: Props) {
   const loadSystemInfo = useCallback(async () => {
     try {
       const res = await api.getSystemInfo();
+      if (!res || !res.app || !res.database) {
+        setInfo(null);
+        setBanner({
+          type: 'err',
+          text: 'Sistem bilgisi uç noktası (/api/v1/system/info) eski backend sürümünde bulunamadı. Lütfen SMC Studio sunucusunu yeniden başlatın.',
+        });
+        return;
+      }
       setInfo(res);
       if (res.last_update_check) {
         setUpdateCheck(res.last_update_check);
@@ -203,7 +211,7 @@ export function SettingsPage({ onUpdateDetected, onSettingsImported }: Props) {
     );
   }
 
-  const isDocker = info?.app.runtime_env === 'docker';
+  const isDocker = info?.app?.runtime_env === 'docker';
   const integrations = info?.integrations;
   const dbStats = info?.database;
 
@@ -286,31 +294,31 @@ export function SettingsPage({ onUpdateDetected, onSettingsImported }: Props) {
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             <div className="rounded-lg border border-slate-800 bg-[#070b12] p-2.5">
               <div className="text-[10px] uppercase tracking-wider text-slate-500">Sürüm</div>
-              <div className="mt-1 text-sm font-bold text-white font-num">v{info?.app.version || '2.0.0'}</div>
+              <div className="mt-1 text-sm font-bold text-white font-num">v{info?.app?.version || '2.0.0'}</div>
             </div>
             <div className="rounded-lg border border-slate-800 bg-[#070b12] p-2.5">
               <div className="text-[10px] uppercase tracking-wider text-slate-500 flex items-center gap-1">
                 <GitCommit className="h-3 w-3" /> Commit
               </div>
               <div className="mt-1 text-sm font-mono font-semibold text-blue-300">
-                {info?.app.short_commit || 'Bilinmiyor'}
+                {info?.app?.short_commit || 'Bilinmiyor'}
               </div>
             </div>
             <div className="rounded-lg border border-slate-800 bg-[#070b12] p-2.5">
               <div className="text-[10px] uppercase tracking-wider text-slate-500 flex items-center gap-1">
                 <GitBranch className="h-3 w-3" /> Dal
               </div>
-              <div className="mt-1 text-sm font-mono text-slate-200">{info?.app.branch || 'master'}</div>
+              <div className="mt-1 text-sm font-mono text-slate-200">{info?.app?.branch || 'master'}</div>
             </div>
             <div className="rounded-lg border border-slate-800 bg-[#070b12] p-2.5">
               <div className="text-[10px] uppercase tracking-wider text-slate-500">Tarih</div>
               <div className="mt-1 text-[11px] text-slate-300 font-num">
-                {formatIsoDate(info?.app.build_time || info?.app.commit_date || info?.app.started_at)}
+                {formatIsoDate(info?.app?.build_time || info?.app?.commit_date || info?.app?.started_at)}
               </div>
             </div>
           </div>
 
-          {info?.app.commit_message && (
+          {info?.app?.commit_message && (
             <div className="rounded-lg border border-slate-800/70 bg-[#070b12]/70 px-3 py-2 text-xs text-slate-300">
               <span className="text-slate-500 mr-2">Son commit:</span>
               <span>{info.app.commit_message}</span>
@@ -482,7 +490,7 @@ export function SettingsPage({ onUpdateDetected, onSettingsImported }: Props) {
                 <Server className="h-4 w-4 text-emerald-400" />
                 <h2 className="text-sm font-semibold text-white">Sistem & Veritabanı Durumu</h2>
               </div>
-              {info?.security.basic_auth_enabled ? (
+              {info?.security?.basic_auth_enabled ? (
                 <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-300">
                   <ShieldCheck className="h-3 w-3" /> Basic Auth Aktif
                 </span>
@@ -500,13 +508,13 @@ export function SettingsPage({ onUpdateDetected, onSettingsImported }: Props) {
               <div className="rounded-lg border border-slate-800 bg-[#070b12] p-2.5">
                 <div className="text-[10px] text-slate-500">Çalışma Süresi (Uptime)</div>
                 <div className="mt-0.5 font-semibold text-slate-100 font-num">
-                  {formatUptime(info?.app.uptime_seconds ?? 0)}
+                  {formatUptime(info?.app?.uptime_seconds ?? 0)}
                 </div>
               </div>
               <div className="rounded-lg border border-slate-800 bg-[#070b12] p-2.5">
                 <div className="text-[10px] text-slate-500">Python / Platform</div>
                 <div className="mt-0.5 font-semibold text-slate-100 font-num">
-                  Py {info?.app.python_version} · {info?.app.platform.split(' ')[0]}
+                  Py {info?.app?.python_version || '—'} · {(info?.app?.platform || '—').split(' ')[0]}
                 </div>
               </div>
               <div className="rounded-lg border border-slate-800 bg-[#070b12] p-2.5">
@@ -528,14 +536,14 @@ export function SettingsPage({ onUpdateDetected, onSettingsImported }: Props) {
                 <HardDrive className="h-3.5 w-3.5 text-slate-400" />
                 <span>Kalıcı Depolama Yolları</span>
               </div>
-              <div className="truncate" title={info?.paths.sqlite_path}>
-                <span className="text-slate-500">DB:</span> {info?.paths.sqlite_path}
+              <div className="truncate" title={info?.paths?.sqlite_path}>
+                <span className="text-slate-500">DB:</span> {info?.paths?.sqlite_path || '—'}
               </div>
-              <div className="truncate" title={info?.paths.historical_dir}>
-                <span className="text-slate-500">Arşiv:</span> {info?.paths.historical_dir}
+              <div className="truncate" title={info?.paths?.historical_dir}>
+                <span className="text-slate-500">Arşiv:</span> {info?.paths?.historical_dir || '—'}
               </div>
-              <div className="truncate" title={info?.paths.custom_strategies_dir}>
-                <span className="text-slate-500">Özel Strateji:</span> {info?.paths.custom_strategies_dir}
+              <div className="truncate" title={info?.paths?.custom_strategies_dir}>
+                <span className="text-slate-500">Özel Strateji:</span> {info?.paths?.custom_strategies_dir || '—'}
               </div>
             </div>
           </div>
@@ -565,8 +573,8 @@ export function SettingsPage({ onUpdateDetected, onSettingsImported }: Props) {
                 },
                 {
                   key: 'SMC_AUTH_USER / PASSWORD',
-                  ok: Boolean(info?.security.basic_auth_enabled),
-                  detail: info?.security.basic_auth_enabled ? 'Aktif' : 'Kapalı (Proxy Auth kullanın)',
+                  ok: Boolean(info?.security?.basic_auth_enabled),
+                  detail: info?.security?.basic_auth_enabled ? 'Aktif' : 'Kapalı (Proxy Auth kullanın)',
                 },
               ].map((row) => (
                 <div
