@@ -10,9 +10,9 @@
  */
 
 import React, { useEffect, useRef, useState } from 'react';
-import { Layers, Maximize2, Minimize2 } from 'lucide-react';
+import { Eye, EyeOff, Layers, Maximize2, Minimize2 } from 'lucide-react';
 import { ChartCanvas, type LayerVisibility } from './ChartCanvas';
-import type { SetupHighlight } from './SmcChartPrimitives';
+import type { ChartDensityMode, SetupHighlight } from './SmcChartPrimitives';
 import type {
   BacktestTrade,
   BarData,
@@ -23,6 +23,25 @@ import type {
   TradeItem,
 } from '../types';
 import type { ChartTimezoneId } from '../utils/timezone';
+
+const DENSITY_STORAGE_KEY = 'smc_chart_density';
+const DENSITY_EVENT = 'smc-chart-density-change';
+
+const DENSITY_OPTIONS: Array<{ id: ChartDensityMode; label: string; title: string }> = [
+  { id: 'focus', label: 'Odak', title: 'Yalnızca aktif kurulum (primary) ve R:R — en sade görünüm' },
+  { id: 'balanced', label: 'Dengeli', title: 'Aktif kurulum + en güncel 3-4 kırılmamış seviye (çakışmasız)' },
+  { id: 'all', label: 'Tümü', title: 'Tüm geçmiş ve kırılmış bölgeler dahil (çakışma korumalı)' },
+];
+
+function loadSavedDensity(): ChartDensityMode {
+  try {
+    const raw = window.localStorage.getItem(DENSITY_STORAGE_KEY);
+    if (raw === 'focus' || raw === 'balanced' || raw === 'all') return raw;
+  } catch {
+    // ignore
+  }
+  return 'balanced';
+}
 
 const LAYER_ACTIVE_STYLES: Record<string, string> = {
   purple: 'border-purple-500/50 bg-purple-500/15 text-purple-300',
@@ -114,7 +133,45 @@ export const StrategyChartPanel: React.FC<StrategyChartPanelProps> = ({
     layersFromMeta(overlays?.layers_meta)
   );
   const lastSchemaRef = useRef<string>('');
+  const [density, setDensity] = useState<ChartDensityMode>(() => loadSavedDensity());
+  const [cleanChart, setCleanChart] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+
+  const handleChangeDensity = (next: ChartDensityMode) => {
+    setDensity(next);
+    setCleanChart(false);
+    try {
+      window.localStorage.setItem(DENSITY_STORAGE_KEY, next);
+      window.dispatchEvent(new CustomEvent(DENSITY_EVENT, { detail: next }));
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    const onDensitySync = (e: Event) => {
+      const detail = (e as CustomEvent<ChartDensityMode>).detail;
+      if (detail === 'focus' || detail === 'balanced' || detail === 'all') {
+        setDensity(detail);
+      }
+    };
+    window.addEventListener(DENSITY_EVENT, onDensitySync);
+    return () => window.removeEventListener(DENSITY_EVENT, onDensitySync);
+  }, []);
+
+  // 'H' kısayolu ile anında Sadece Mumlar aç/kapa (input içinde yazarken tetiklenmez)
+  useEffect(() => {
+    const onShortcut = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'h' || e.key === 'H') {
+        setCleanChart((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onShortcut);
+    return () => window.removeEventListener('keydown', onShortcut);
+  }, []);
   const [viewportH, setViewportH] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerHeight : 860
   );
@@ -212,8 +269,45 @@ export const StrategyChartPanel: React.FC<StrategyChartPanelProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Görünüm Yoğunluğu: Odak | Dengeli | Tümü + Sadece Mumlar */}
+          <div className="inline-flex items-center rounded-md border border-slate-800 bg-[#070b12] p-0.5">
+            {DENSITY_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => handleChangeDensity(opt.id)}
+                title={opt.title}
+                className={`rounded px-2 py-0.5 text-[10px] font-semibold transition ${
+                  !cleanChart && density === opt.id
+                    ? 'bg-blue-600 text-white shadow-xs'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setCleanChart((prev) => !prev)}
+            title={
+              cleanChart
+                ? 'Çizimleri Geri Göster (Kısayol: H)'
+                : 'Sadece Mumları Göster — Tüm Çizimleri Geçici Gizle (Kısayol: H)'
+            }
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+              cleanChart
+                ? 'border-amber-500/60 bg-amber-500/15 text-amber-300'
+                : 'border-slate-800 bg-[#070b12] text-slate-400 hover:border-slate-700 hover:text-slate-200'
+            }`}
+          >
+            {cleanChart ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+            <span className="hidden md:inline">{cleanChart ? 'Gizli' : 'Mumlar'}</span>
+          </button>
+
           {/* Aktif Stratejinin Geçerli Gösterge Katmanları (Dinamik) */}
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className={`flex flex-wrap items-center gap-1.5 ${cleanChart ? 'opacity-40' : ''}`}>
             <Layers className="h-3.5 w-3.5 text-slate-500 mr-0.5" />
             {(overlays?.layers_meta || []).map((m) => {
               const isOn = Boolean(layers[m.key as OverlayLayerKey]);
@@ -306,6 +400,8 @@ export const StrategyChartPanel: React.FC<StrategyChartPanelProps> = ({
           bars={bars}
           overlays={overlays}
           layers={layers}
+          density={density}
+          cleanChart={cleanChart}
           liveTick={liveTick}
           digits={digits}
           timezone={timezone}

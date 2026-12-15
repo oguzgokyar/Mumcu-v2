@@ -13,6 +13,7 @@ import {
 } from 'lightweight-charts';
 import {
   SmcVisualPrimitive,
+  type ChartDensityMode,
   type SetupHighlight,
 } from './SmcChartPrimitives';
 import type { BacktestTrade, BarData, LiveTick, SmcOverlays, TradeItem } from '../types';
@@ -40,6 +41,8 @@ interface Props {
   bars: BarData[];
   overlays?: SmcOverlays | null;
   layers: LayerVisibility;
+  density?: ChartDensityMode;
+  cleanChart?: boolean;
   liveTick?: LiveTick | null;
   digits?: number;
   timezone?: ChartTimezoneId;
@@ -77,6 +80,8 @@ export const ChartCanvas: React.FC<Props> = ({
   bars,
   overlays,
   layers,
+  density = 'balanced',
+  cleanChart = false,
   liveTick,
   digits = 2,
   timezone = 'Europe/Istanbul',
@@ -156,6 +161,8 @@ export const ChartCanvas: React.FC<Props> = ({
       strategyId: null,
       overlays: null,
       layers: { fvg: true, ob: true, bos: true, liquidity: true, rrBox: true },
+      density: 'balanced',
+      cleanChart: false,
       setup: null,
       openPositions: [],
       selectedTrade: null,
@@ -282,6 +289,8 @@ export const ChartCanvas: React.FC<Props> = ({
         liquidity: layers.liquidity,
         rrBox: showRR,
       },
+      density,
+      cleanChart,
       setup: setupHighlight,
       openPositions,
       selectedTrade,
@@ -302,7 +311,7 @@ export const ChartCanvas: React.FC<Props> = ({
       }
     }
     indicatorSeriesRef.current = [];
-    if (layers.indicators !== false && overlays?.indicator_lines?.length) {
+    if (!cleanChart && layers.indicators !== false && overlays?.indicator_lines?.length) {
       for (const specLine of overlays.indicator_lines) {
         if (!specLine.points || specLine.points.length === 0) continue;
         const ls = chart.addLineSeries({
@@ -318,10 +327,12 @@ export const ChartCanvas: React.FC<Props> = ({
       }
     }
 
-    // Markerlar: Strateji özel marker'ları (SWEEP, RSI2) + isteğe bağlı Swings
+    // Markerlar: Strateji özel marker'ları (SWEEP, RSI2) + isteğe bağlı Swings (yoğunluk moduna göre)
     const markers: SeriesMarker<Time>[] = [];
-    if (overlays && layers.markers !== false && overlays.markers?.length) {
-      for (const mk of overlays.markers.slice(-24)) {
+    const markerCap = density === 'focus' ? 8 : density === 'balanced' ? 14 : 24;
+    const swingCap = density === 'focus' ? 0 : density === 'balanced' ? 12 : 24;
+    if (!cleanChart && overlays && layers.markers !== false && overlays.markers?.length) {
+      for (const mk of overlays.markers.slice(-markerCap)) {
         markers.push({
           time: mk.time as Time,
           position: mk.position,
@@ -331,8 +342,8 @@ export const ChartCanvas: React.FC<Props> = ({
         });
       }
     }
-    if (overlays && layers.swings) {
-      for (const sw of overlays.swings.slice(-24)) {
+    if (!cleanChart && swingCap > 0 && overlays && layers.swings) {
+      for (const sw of overlays.swings.slice(-swingCap)) {
         markers.push({
           time: sw.time as Time,
           position: sw.direction === 'high' ? 'aboveBar' : 'belowBar',
@@ -367,11 +378,11 @@ export const ChartCanvas: React.FC<Props> = ({
       priceLinesRef.current.push(pl);
     };
 
-    if (selectedTrade) {
+    if (!cleanChart && selectedTrade) {
       addAxisLine(selectedTrade.entry_price, 'rgba(96, 165, 250, 0.65)', `GİRİŞ #${selectedTrade.id}`, LineStyle.Dotted);
       addAxisLine(selectedTrade.stop_loss, 'rgba(244, 63, 94, 0.65)', 'SL', LineStyle.Dotted);
       addAxisLine(selectedTrade.take_profit, 'rgba(16, 185, 129, 0.65)', 'TP', LineStyle.Dotted);
-    } else if (showRR) {
+    } else if (!cleanChart && showRR) {
       const activeOpen =
         openPositions.find((p) => strategyId && p.strategy_id === strategyId) || openPositions[0];
       if (activeOpen) {
@@ -416,6 +427,8 @@ export const ChartCanvas: React.FC<Props> = ({
     bars,
     overlays,
     layers,
+    density,
+    cleanChart,
     digits,
     setupHighlight,
     openPositions,
