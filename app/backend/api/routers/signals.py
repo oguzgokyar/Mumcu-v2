@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.backend.api.routers._shared import _EXIT_REASON_LABELS, _SIGNAL_REASON_LABELS, _ctx, _enrich_any_trade
 from app.backend.common.instruments import infer_instrument_spec, normalize_symbol
+from app.backend.engine.ai_dossier import build_signal_item_dossier
 from app.backend.engine.chart_overlays import (
     TF_SECONDS,
     build_cockpit_multi_decisions,
@@ -429,6 +430,28 @@ async def get_signals_cockpit(
         "audit_timeline": audit_timeline,
         "timestamp": ctx.clock.now().isoformat(),
     }
+
+
+@router.get("/signals/dossier")
+async def get_signal_dossier(
+    request: Request,
+    kind: str = Query(default="trade"),
+    ref: str = Query(...),
+    bars_before: int = Query(default=25, ge=5, le=120),
+    bars_after: int = Query(default=15, ge=2, le=60),
+) -> dict[str, Any]:
+    """Backtest ile birebir aynı tek kaynaklı AI analiz paketini Sinyaller kayıtları için üretir."""
+    ctx = _ctx(request)
+    try:
+        return await build_signal_item_dossier(
+            ctx,
+            kind=kind,
+            ref=ref,
+            bars_before=bars_before,
+            bars_after=bars_after,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.post("/signals/{signal_id}/execute")

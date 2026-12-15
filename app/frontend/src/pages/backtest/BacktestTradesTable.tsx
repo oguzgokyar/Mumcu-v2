@@ -1,5 +1,6 @@
 import React from 'react';
-import { Copy, Link2, Plus, Sparkles, Tag, Trash2, X } from 'lucide-react';
+import { Copy, Link2, Plus, X } from 'lucide-react';
+import { AiDossierActions } from '../../components/AiDossierActions';
 import type { BacktestStrategyResult, BacktestTagDef, BacktestTrade } from '../../types';
 import { formatDateTimeInTz, getTimezoneShortLabel, type ChartTimezoneId } from '../../utils/timezone';
 import { QUICK_TAG_PRESETS, TAG_COLOR_STYLES } from './backtestHelpers';
@@ -28,7 +29,7 @@ interface Props {
   handleSelectTrade: (trade: BacktestTrade) => Promise<void> | void;
   handleCopyUid: (uid: string) => Promise<void> | void;
   handleShareTradeLink: (trade: BacktestTrade) => Promise<void> | void;
-  handleCopyAiPrompt: (tradeUid: string, openPreview?: boolean) => Promise<void> | void;
+  handleCopyAiPrompt: (tradeUid: string, openPreview?: boolean) => Promise<boolean | void> | boolean | void;
 }
 
 export const BacktestTradesTable: React.FC<Props> = ({
@@ -341,15 +342,12 @@ export const BacktestTradesTable: React.FC<Props> = ({
                                       >
                                         <Copy className="h-3 w-3" />
                                       </button>
-                                      <button
-                                        type="button"
-                                        disabled={loadingDossierUid === t.trade_uid}
-                                        onClick={() => handleCopyAiPrompt(t.trade_uid!, false)}
-                                        className="rounded border border-purple-500/35 bg-purple-500/10 p-1 text-purple-300 hover:bg-purple-500/25 disabled:opacity-40"
-                                        title="AI analiz paketini kopyala"
-                                      >
-                                        <Sparkles className="h-3 w-3" />
-                                      </button>
+                                      <AiDossierActions
+                                        variant="compact"
+                                        loading={loadingDossierUid === t.trade_uid}
+                                        onCopy={() => handleCopyAiPrompt(t.trade_uid!, false)}
+                                        copyTitle="AI analiz paketini kopyala"
+                                      />
                                     </div>
                                   )}
                                 </td>

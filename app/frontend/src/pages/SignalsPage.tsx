@@ -26,6 +26,8 @@ import {
   RotateCcw,
   Sparkles,
 } from 'lucide-react';
+import { AiDossierActions } from '../components/AiDossierActions';
+import { AiDossierModal } from '../components/AiDossierModal';
 import {
   StrategyDecisionSummaryBlock,
   getDecisionSetupBadgeClass,
@@ -34,6 +36,7 @@ import { StrategyChartPanel } from '../components/StrategyChartPanel';
 import { SignalsFeedSidebar } from './signals/SignalsFeedSidebar';
 import { api } from '../services/api';
 import type {
+  AiDossierResponse,
   LiveTick,
   SignalInspectKind,
   SignalItem,
@@ -106,6 +109,14 @@ export const SignalsPage: React.FC<Props> = ({
   const [error, setError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [dossierModal, setDossierModal] = useState<AiDossierResponse | null>(null);
+  const [loadingDossierKey, setLoadingDossierKey] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2400);
+  }, []);
 
   // Sağ alt liste sekmeleri ve filtreleri
   const [listTab, setListTab] = useState<'trades' | 'signals'>(() =>
@@ -313,6 +324,32 @@ export const SignalsPage: React.FC<Props> = ({
     window.setTimeout(() => setCopiedLink(false), 1800);
   };
 
+  const handleAiDossier = useCallback(
+    async (kind: SignalInspectKind, ref: string, openPreview = false): Promise<boolean> => {
+      const key = `${kind}:${ref}`;
+      setLoadingDossierKey(key);
+      setError(null);
+      try {
+        const res = await api.getSignalDossier({ kind, ref });
+        if (openPreview) {
+          setDossierModal(res);
+        } else {
+          await navigator.clipboard.writeText(res.ai_prompt);
+          showToast(
+            `AI analiz paketi kopyalandı (${res.dossier.lifecycle_badge || 'SİNYAL'} · ${res.dossier.ohlcv_window.length} mum)`
+          );
+        }
+        return true;
+      } catch (e) {
+        setError((e as Error).message);
+        return false;
+      } finally {
+        setLoadingDossierKey(null);
+      }
+    },
+    [showToast]
+  );
+
   const handleCloseOpenPosition = async (tradeId: number) => {
     setActionBusy(true);
     try {
@@ -499,6 +536,23 @@ export const SignalsPage: React.FC<Props> = ({
             <span>{copiedLink ? 'Link Kopyalandı' : 'Linki Paylaş'}</span>
           </button>
 
+          {selectedRef && (data?.resolved_kind || selectedKind) && (
+            <AiDossierActions
+              size="sm"
+              loading={
+                loadingDossierKey === `${data?.resolved_kind || selectedKind}:${selectedRef}`
+              }
+              onCopy={() =>
+                handleAiDossier((data?.resolved_kind || selectedKind)!, selectedRef, false)
+              }
+              onPreview={() =>
+                handleAiDossier((data?.resolved_kind || selectedKind)!, selectedRef, true)
+              }
+              copyTitle="Bu kaydın kendi stratejisi ve durumuna özel AI analiz paketini panoya kopyala"
+              previewTitle="Bu kaydın AI analiz paketini önizle"
+            />
+          )}
+
           {activeSymbol && (
             <button
               type="button"
@@ -534,6 +588,12 @@ export const SignalsPage: React.FC<Props> = ({
       {data?.lifecycle_note && (
         <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
           {data.lifecycle_note}
+        </div>
+      )}
+
+      {toast && (
+        <div className="rounded-lg border border-purple-500/40 bg-purple-500/10 px-3 py-2 text-xs text-purple-200">
+          {toast}
         </div>
       )}
 
@@ -941,6 +1001,15 @@ export const SignalsPage: React.FC<Props> = ({
           onSelectRecord={onSelectRecord}
         />
       </div>
+
+      <AiDossierModal
+        dossierModal={dossierModal}
+        onClose={() => setDossierModal(null)}
+        onCopyPrompt={async (prompt) => {
+          await navigator.clipboard.writeText(prompt);
+          showToast('AI analiz promptu panoya kopyalandı');
+        }}
+      />
     </div>
   );
 };

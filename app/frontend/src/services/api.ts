@@ -1,4 +1,5 @@
 import type {
+  AiDossierResponse,
   AuditEvent,
   BacktestRunResult,
   BacktestTagDef,
@@ -193,6 +194,20 @@ export const api = {
     if (params.timeframe) q.set('timeframe', params.timeframe);
     return request<SignalsCockpitResponse>(`/signals/cockpit?${q.toString()}`, { signal });
   },
+  getSignalDossier: (params: {
+    kind: SignalInspectKind;
+    ref: string;
+    barsBefore?: number;
+    barsAfter?: number;
+  }) => {
+    const q = new URLSearchParams({
+      kind: params.kind,
+      ref: params.ref,
+      bars_before: String(params.barsBefore ?? 25),
+      bars_after: String(params.barsAfter ?? 15),
+    });
+    return request<AiDossierResponse>(`/signals/dossier?${q.toString()}`);
+  },
   executeSignal: (signalId: number, force = false) =>
     request<{ ok: boolean; trade: TradeItem }>(`/signals/${signalId}/execute?force=${force}`, {
       method: 'POST',
@@ -304,7 +319,7 @@ export const api = {
       body: JSON.stringify(body),
     }),
   getTradeDossier: (tradeUid: string, barsBefore = 25, barsAfter = 10) =>
-    request<TradeDossierResponse>(
+    request<AiDossierResponse>(
       `/backtest/trades/${encodeURIComponent(tradeUid)}/dossier?bars_before=${barsBefore}&bars_after=${barsAfter}`
     ),
   getNewsStatus: () => request<{ status: NewsCalendarStatus }>('/historical/news-status'),

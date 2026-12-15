@@ -8,18 +8,18 @@ import {
   Copy,
   Database,
   Download,
-  FileText,
   Link2,
   Play,
   Plus,
   RotateCcw,
   Save,
   Search,
-  Sparkles,
   Tag,
   Upload,
   X,
 } from 'lucide-react';
+import { AiDossierActions } from '../components/AiDossierActions';
+import { AiDossierModal } from '../components/AiDossierModal';
 import { DynamicParamsForm } from '../components/DynamicParamsForm';
 import { EquityChart } from '../components/EquityChart';
 import { StrategyChartPanel } from '../components/StrategyChartPanel';
@@ -61,7 +61,6 @@ import {
 } from './backtest/backtestHelpers';
 import { BacktestSummaryTables } from './backtest/BacktestSummaryTables';
 import { BacktestTradesTable } from './backtest/BacktestTradesTable';
-import { TradeDossierModal } from './backtest/TradeDossierModal';
 
 interface Props {
   watchlist: InstrumentItem[];
@@ -736,7 +735,7 @@ export const BacktestStudio: React.FC<Props> = ({
     }
   };
 
-  const handleCopyAiPrompt = async (tradeUid: string, openPreview = false) => {
+  const handleCopyAiPrompt = async (tradeUid: string, openPreview = false): Promise<boolean> => {
     setLoadingDossierUid(tradeUid);
     setError(null);
     try {
@@ -747,8 +746,10 @@ export const BacktestStudio: React.FC<Props> = ({
         await navigator.clipboard.writeText(data.ai_prompt);
         showToast(`AI analiz paketi kopyalandı (${data.dossier.ohlcv_window.length} mum + anatomi)`);
       }
+      return true;
     } catch (e) {
       setError((e as Error).message);
+      return false;
     } finally {
       setLoadingDossierUid(null);
     }
@@ -762,6 +763,7 @@ export const BacktestStudio: React.FC<Props> = ({
     setError(null);
     try {
       const data = await api.getTradeDossier(cleaned);
+      if (!data.run_id) throw new Error('Backtest koşu kimliği bulunamadı');
       const loadedRun = await api.getBacktestRun(data.run_id);
       setResult(loadedRun);
       setActiveSymbolFilter('ALL');
@@ -1829,26 +1831,12 @@ export const BacktestStudio: React.FC<Props> = ({
                                     <Link2 className="h-3 w-3" />
                                     Linki Paylaş
                                   </button>
-                                  <button
-                                    type="button"
-                                    disabled={loadingDossierUid === currentTr.trade_uid}
-                                    onClick={() => handleCopyAiPrompt(currentTr.trade_uid!, false)}
-                                    className="font-sans inline-flex items-center gap-1 rounded-md border border-purple-500/40 bg-purple-500/15 px-2 py-0.5 text-[10px] font-semibold text-purple-200 hover:bg-purple-500/25 disabled:opacity-50"
-                                    title="OHLCV + kurulum anatomisi + MFE/MAE içeren hazır AI analiz promptunu panoya kopyala"
-                                  >
-                                    <Sparkles className="h-3 w-3" />
-                                    {loadingDossierUid === currentTr.trade_uid ? '...' : 'AI Paketi Kopyala'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={loadingDossierUid === currentTr.trade_uid}
-                                    onClick={() => handleCopyAiPrompt(currentTr.trade_uid!, true)}
-                                    className="font-sans inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-300 hover:border-blue-500 hover:text-white disabled:opacity-50"
-                                    title="AI analiz paketini önizle"
-                                  >
-                                    <FileText className="h-3 w-3" />
-                                    Önizle
-                                  </button>
+                                  <AiDossierActions
+                                    size="xs"
+                                    loading={loadingDossierUid === currentTr.trade_uid}
+                                    onCopy={() => handleCopyAiPrompt(currentTr.trade_uid!, false)}
+                                    onPreview={() => handleCopyAiPrompt(currentTr.trade_uid!, true)}
+                                  />
                                 </div>
                               )}
                             </div>
@@ -1949,7 +1937,7 @@ export const BacktestStudio: React.FC<Props> = ({
         )}
       </div>
 
-      <TradeDossierModal
+      <AiDossierModal
         dossierModal={dossierModal}
         onClose={() => setDossierModal(null)}
         onCopyPrompt={async (prompt) => {

@@ -18,7 +18,7 @@ Bu dosya hem geliştiricilerin hem de AI kodlama araçlarının projede tek adı
 | REST API | [routes.py](app/backend/api/routes.py) + `api/routers/` (`market.py`, `strategies.py`, `autopilot.py`, `signals.py`, `backtest.py`, `_shared.py`) | `/api/v1/*` uç noktaları (alan bazlı düz router'lar) |
 | Tarama & Otopilot | [scanner.py](app/backend/engine/scanner.py), [autopilot.py](app/backend/engine/autopilot.py), [shields.py](app/backend/engine/shields.py), [decision_chain.py](app/backend/engine/decision_chain.py) | Paralel çoklu-TF tarayıcı, Paper Otopilot, kalkanlar |
 | Backtest Paketi | `engine/backtest/` (`__init__.py`, `signals.py`, `simulator.py`, `metrics.py`, `engine.py`) | O(N) causal sinyal üretimi, kronolojik simülasyon, metrikler, çoklu sembol orkestrasyonu |
-| SMC & Grafikler | [smc_causal.py](app/backend/engine/smc_causal.py), [chart_overlays.py](app/backend/engine/chart_overlays.py) | Nedensel FVG/OB/BOS/Swing/Likidite ve ortak grafik overlay paketi |
+| SMC & Grafikler | [smc_causal.py](app/backend/engine/smc_causal.py), [chart_overlays.py](app/backend/engine/chart_overlays.py), [ai_dossier.py](app/backend/engine/ai_dossier.py) | Nedensel FVG/OB/BOS/Swing/Likidite, tek kaynaklı grafik overlay hattı ve tek kaynaklı AI Analiz Paketi (Backtest + Sinyaller) |
 | Veri Sağlayıcılar | [router.py](app/backend/providers/router.py), [biquote_ws.py](app/backend/providers/biquote_ws.py), [biquote_rest.py](app/backend/providers/biquote_rest.py), [yahoo_provider.py](app/backend/providers/yahoo_provider.py), [historical_archive.py](app/backend/providers/historical_archive.py) | Hibrit canlı akış, singleflight cache, 4 yıllık Parquet arşivi |
 | Stratejiler | [base.py](app/backend/strategies/base.py), [registry.py](app/backend/strategies/registry.py) + 7 yerleşik strateji dosyası | `BaseStrategy` sözleşmesi, AST + dry-run özel strateji yükleyici |
 | Depolama (SQLite WAL) | [db.py](app/backend/storage/db.py), [db_trading.py](app/backend/storage/db_trading.py), [db_backtest.py](app/backend/storage/db_backtest.py) | Şema/migrasyon/ayarlar + trading ve backtest mixin'leri |
@@ -35,8 +35,8 @@ Bu dosya hem geliştiricilerin hem de AI kodlama araçlarının projede tek adı
   - `SettingsPage.tsx` — Veri sağlığı, yedekleme ve GitHub/Coolify güncelleme
   - `SignalsPage.tsx` + `pages/signals/SignalsFeedSidebar.tsx` — Sinyal akışı ve kokpit
   - `StrategiesPage.tsx` + `pages/strategies/` (`GlobalSettingsTab.tsx`, `CustomStrategyModal.tsx`) — Strateji merkezi
-  - `BacktestStudio.tsx` + `pages/backtest/` (`backtestHelpers.ts`, `BacktestSummaryTables.tsx`, `BacktestTradesTable.tsx`, `TradeDossierModal.tsx`) — 4 yıllık backtest stüdyosu
-- **Ortak Grafik Bileşenleri (`components/`):** `ChartCanvas.tsx`, `SmcChartPrimitives.ts`, `StrategyChartPanel.tsx`, `EquityChart.tsx`, `DynamicParamsForm.tsx`, `CockpitCards.tsx`
+  - `BacktestStudio.tsx` + `pages/backtest/` (`backtestHelpers.ts`, `BacktestSummaryTables.tsx`, `BacktestTradesTable.tsx`) — 4 yıllık backtest stüdyosu
+- **Ortak Grafik & AI Bileşenleri (`components/`):** `ChartCanvas.tsx`, `SmcChartPrimitives.ts`, `SmcLabelPlacer.ts`, `StrategyChartPanel.tsx`, `AiDossierModal.tsx`, `AiDossierActions.tsx`, `EquityChart.tsx`, `DynamicParamsForm.tsx`, `CockpitCards.tsx`
 
 ---
 

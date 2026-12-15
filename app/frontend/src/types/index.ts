@@ -476,26 +476,64 @@ export interface BacktestTrade {
   note?: string;
 }
 
-export interface TradeDossierResponse {
-  run_id: string;
+export type AiDossierAnalysisMode =
+  | 'backtest_trade'
+  | 'live_position'
+  | 'closed_trade'
+  | 'active_signal'
+  | 'historical_signal';
+
+export interface AiDossierResponse {
+  source_type?: 'backtest' | 'signals';
+  analysis_mode?: AiDossierAnalysisMode;
+  is_live?: boolean;
+  resolved_kind?: SignalInspectKind;
+  run_id?: string;
   strategy_id: string;
-  trade_id: number;
+  trade_id?: number;
+  signal_uid?: string;
   ai_prompt: string;
   dossier: {
     trade_uid: string;
-    run_id: string;
+    run_id?: string;
+    source_type?: 'backtest' | 'signals';
+    analysis_mode?: AiDossierAnalysisMode;
+    lifecycle_status?: string;
+    lifecycle_badge?: string;
+    lifecycle_label?: string;
+    is_live?: boolean;
     symbol: string;
     timeframe: string;
     strategy_id: string;
     strategy_name: string;
     sl_tp_policy: string;
     strategy_params: Record<string, unknown>;
+    session?: {
+      code: string;
+      label: string;
+      killzone: boolean;
+      liquidity: string;
+    };
     trade: BacktestTrade & {
+      signal_uid?: string;
       entry_time_utc?: string;
-      exit_time_utc?: string;
+      exit_time_utc?: string | null;
+      expires_at_utc?: string | null;
       duration_hours?: number;
       planned_rr?: number;
       risk_pips?: number;
+      current_price?: number | null;
+      unrealized_pnl?: number | null;
+      sl_risk_usd?: number | null;
+      take_profit_2?: number | null;
+      distance_to_entry_pips?: number | null;
+      status?: string;
+      score?: number | null;
+      exit_reason_label?: string | null;
+      invalidation_reason?: string | null;
+      invalidation_label?: string | null;
+      linked_trade_id?: number | null;
+      linked_trade_summary?: string | null;
     };
     anatomy: {
       decision_stage?: string | null;
@@ -509,6 +547,7 @@ export interface TradeDossierResponse {
     };
     tags: string[];
     note: string;
+    audit_timeline?: AuditEvent[];
     ohlcv_window: Array<{
       time_utc: string;
       o: number;
@@ -519,6 +558,8 @@ export interface TradeDossierResponse {
     }>;
   };
 }
+
+export type TradeDossierResponse = AiDossierResponse;
 
 export interface BacktestYearlyRow {
   year: number;
