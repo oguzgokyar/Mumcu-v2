@@ -5,6 +5,7 @@ Ekstra ağır bağımlılık olmadan doğrudan async httpx ile çalışır.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from datetime import datetime, timezone
@@ -51,6 +52,28 @@ class YahooFinanceProvider(MarketDataProvider):
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             "Accept": "application/json",
         }
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._client is None or self._client.is_closed or self._client_loop is not loop:
+            self._client = httpx.AsyncClient(
+                timeout=self.timeout,
+                headers=self._headers,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+            self._client_loop = loop
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            try:
+                await self._client.aclose()
+            except Exception:
+                pass
+        self._client = None
+        self._client_loop = None
 
     @staticmethod
     def to_yahoo_ticker(symbol: str) -> str:
@@ -71,10 +94,10 @@ class YahooFinanceProvider(MarketDataProvider):
         url = YAHOO_CHART_URL.format(ticker=ticker)
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout, headers=self._headers) as client:
-                resp = await client.get(url, params={"interval": y_interval, "range": y_range})
-                resp.raise_for_status()
-                data = resp.json()
+            client = self._get_client()
+            resp = await client.get(url, params={"interval": y_interval, "range": y_range})
+            resp.raise_for_status()
+            data = resp.json()
         except Exception as exc:
             logger.debug("Yahoo OHLC hatası (%s -> %s): %s", norm, ticker, exc)
             return []
@@ -137,10 +160,10 @@ class YahooFinanceProvider(MarketDataProvider):
         ticker = self.to_yahoo_ticker(norm)
         url = YAHOO_CHART_URL.format(ticker=ticker)
         try:
-            async with httpx.AsyncClient(timeout=self.timeout, headers=self._headers) as client:
-                resp = await client.get(url, params={"interval": "1m", "range": "1d"})
-                resp.raise_for_status()
-                data = resp.json()
+            client = self._get_client()
+            resp = await client.get(url, params={"interval": "1m", "range": "1d"})
+            resp.raise_for_status()
+            data = resp.json()
         except Exception as exc:
             logger.debug("Yahoo quote hatası (%s): %s", norm, exc)
             return None

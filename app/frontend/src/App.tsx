@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -14,13 +14,13 @@ import {
   Wifi,
   WifiOff,
 } from 'lucide-react';
-import { AutopilotDesk } from './pages/AutopilotDesk';
-import { BacktestStudio } from './pages/BacktestStudio';
-import { LiveCockpit } from './pages/LiveCockpit';
-import { MultiScanner } from './pages/MultiScanner';
-import { SettingsPage } from './pages/SettingsPage';
-import { SignalsPage } from './pages/SignalsPage';
-import { StrategiesPage } from './pages/StrategiesPage';
+const AutopilotDesk = lazy(() => import('./pages/AutopilotDesk').then((m) => ({ default: m.AutopilotDesk })));
+const BacktestStudio = lazy(() => import('./pages/BacktestStudio').then((m) => ({ default: m.BacktestStudio })));
+const LiveCockpit = lazy(() => import('./pages/LiveCockpit').then((m) => ({ default: m.LiveCockpit })));
+const MultiScanner = lazy(() => import('./pages/MultiScanner').then((m) => ({ default: m.MultiScanner })));
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
+const SignalsPage = lazy(() => import('./pages/SignalsPage').then((m) => ({ default: m.SignalsPage })));
+const StrategiesPage = lazy(() => import('./pages/StrategiesPage').then((m) => ({ default: m.StrategiesPage })));
 import { api } from './services/api';
 import { liveWs } from './services/ws';
 import {
@@ -327,22 +327,10 @@ export function App() {
   const navItems: Array<{ id: TabId; label: string; icon: React.ReactNode; badge?: number }> = [
     { id: 'live', label: 'Canlı Takip', icon: <Activity className="h-4 w-4" /> },
     {
-      id: 'signals',
-      label: 'Sinyaller',
-      icon: <History className="h-4 w-4" />,
-      badge: signalsBadgeCount || undefined,
-    },
-    {
       id: 'scanner',
-      label: 'Çoklu Tarayıcı',
+      label: 'Çoklu Tarama',
       icon: <Radar className="h-4 w-4" />,
       badge: scannerSnap?.signals_count || undefined,
-    },
-    {
-      id: 'strategies',
-      label: 'Stratejiler',
-      icon: <SlidersHorizontal className="h-4 w-4" />,
-      badge: activeStrategies.length || undefined,
     },
     {
       id: 'autopilot',
@@ -350,7 +338,19 @@ export function App() {
       icon: <Bot className="h-4 w-4" />,
       badge: summary?.open_positions_count || undefined,
     },
+    {
+      id: 'signals',
+      label: 'Sinyaller',
+      icon: <History className="h-4 w-4" />,
+      badge: signalsBadgeCount || undefined,
+    },
     { id: 'backtest', label: 'Backtest', icon: <BarChart3 className="h-4 w-4" /> },
+    {
+      id: 'strategies',
+      label: 'Stratejiler',
+      icon: <SlidersHorizontal className="h-4 w-4" />,
+      badge: activeStrategies.length || undefined,
+    },
     {
       id: 'settings',
       label: 'Ayarlar',
@@ -403,26 +403,6 @@ export function App() {
 
           {/* Sağ Durum Göstergeleri */}
           <div className="flex items-center gap-2">
-            {/* Canlı XAUUSD & EURUSD mini fiyatlar */}
-            <div className="hidden 2xl:flex items-center gap-2">
-              {(['XAUUSD', 'EURUSD'] as const).map((sym) => {
-                const t = liveTicks[sym];
-                if (!t) return null;
-                return (
-                  <button
-                    key={sym}
-                    onClick={() => openInLive(sym, strategyId, timeframe)}
-                    className="rounded-lg border border-slate-800 bg-[#0d1320] px-2.5 py-1 text-[11px] font-num hover:border-slate-700"
-                  >
-                    <span className="text-slate-400 mr-1.5">{sym}</span>
-                    <span className="text-slate-100 font-semibold">
-                      {t.mid.toFixed(sym === 'EURUSD' ? 5 : 2)}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
             {summary && (
               <button
                 onClick={() => navigateTab('autopilot')}
@@ -498,6 +478,13 @@ export function App() {
 
       {/* Ana İçerik */}
       <main className="flex-1 mx-auto w-full max-w-[1600px] px-3 sm:px-5 py-4 pb-20 lg:pb-6">
+        <Suspense
+          fallback={
+            <div className="flex items-center justify-center py-24 text-sm text-slate-400">
+              Sayfa yükleniyor...
+            </div>
+          }
+        >
         {tab === 'live' && (
           <LiveCockpit
             symbol={symbol}
@@ -615,6 +602,7 @@ export function App() {
             }}
           />
         )}
+        </Suspense>
       </main>
 
       {/* Mobil / Tablet Alt Navigasyon */}

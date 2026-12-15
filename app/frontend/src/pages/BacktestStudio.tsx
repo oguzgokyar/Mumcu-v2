@@ -50,58 +50,18 @@ import {
   type ChartTimezoneId,
 } from '../utils/timezone';
 
-const DURATION_PRESETS: Array<{ label: string; years: number }> = [
-  { label: '3 Ay', years: 0.25 },
-  { label: '6 Ay', years: 0.5 },
-  { label: '1 Yıl', years: 1 },
-  { label: '2 Yıl', years: 2 },
-  { label: '4 Yıl', years: 4 },
-];
-
-const SINYALCI_FIVE = ['XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'NAS100'];
-const TIMEFRAME_CHOICES = ['5m', '15m', '30m', '1h', '4h', '1d'];
-const DEFAULT_RISK_CFG: StrategyRiskConfig = {
-  sl_mode: 'strategy',
-  sl_value: null,
-  tp_mode: 'rr',
-  tp_value: null,
-};
-const TAG_COLOR_STYLES: Record<string, string> = {
-  blue: 'border-blue-500/40 bg-blue-500/15 text-blue-300',
-  emerald: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300',
-  rose: 'border-rose-500/40 bg-rose-500/15 text-rose-300',
-  amber: 'border-amber-500/40 bg-amber-500/15 text-amber-300',
-  purple: 'border-purple-500/40 bg-purple-500/15 text-purple-300',
-  cyan: 'border-cyan-500/40 bg-cyan-500/15 text-cyan-300',
-};
-const QUICK_TAG_PRESETS: Array<{ name: string; color: string }> = [
-  { name: 'Harika Kurulum', color: 'emerald' },
-  { name: 'Hatalı Giriş', color: 'rose' },
-  { name: 'Erken Stop', color: 'amber' },
-  { name: 'Haber / Spike', color: 'purple' },
-  { name: 'İncele', color: 'cyan' },
-];
-
-function inferDigits(sym: string): number {
-  const s = (sym || '').toUpperCase();
-  if (s.includes('JPY')) return 3;
-  if (
-    s.includes('XAU') ||
-    s.includes('XAG') ||
-    s.includes('NAS') ||
-    s.includes('USTEC') ||
-    s.includes('US30') ||
-    s.includes('SPX') ||
-    s.includes('DE40') ||
-    s.includes('UK100') ||
-    s.includes('WTI') ||
-    s.includes('BRENT')
-  ) {
-    return 2;
-  }
-  if (s.length === 6 && /^[A-Z]+$/.test(s)) return 5;
-  return 2;
-}
+import {
+  DEFAULT_RISK_CFG,
+  DURATION_PRESETS,
+  QUICK_TAG_PRESETS,
+  SINYALCI_FIVE,
+  TAG_COLOR_STYLES,
+  TIMEFRAME_CHOICES,
+  inferDigits,
+} from './backtest/backtestHelpers';
+import { BacktestSummaryTables } from './backtest/BacktestSummaryTables';
+import { BacktestTradesTable } from './backtest/BacktestTradesTable';
+import { TradeDossierModal } from './backtest/TradeDossierModal';
 
 interface Props {
   watchlist: InstrumentItem[];
@@ -1636,341 +1596,26 @@ export const BacktestStudio: React.FC<Props> = ({
           </div>
         ) : (
           <>
-            {/* Çoklu Strateji Karşılaştırma Tablosu */}
-            <div className="rounded-xl border border-slate-800/80 bg-[#0d1320] p-4 overflow-x-auto">
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                <div>
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-                    Strateji Karşılaştırması · {result.symbol} (
-                    {result.timeframe === 'auto'
-                      ? `Strateji Varsayılanı: ${(result.timeframes_used || []).map((t) => t.toUpperCase()).join(' / ')}`
-                      : result.timeframe.toUpperCase()}
-                    )
-                  </h3>
-                  <p className="font-num text-[11px] text-slate-400 mt-0.5">
-                    {(selectedRes?.start_time || result.start_time).slice(0, 10)} →{' '}
-                    {(selectedRes?.end_time || result.end_time).slice(0, 10)} (
-                    {selectedRes?.coverage_years ?? result.coverage_years ?? 0} yıl ·{' '}
-                    {(selectedRes?.bars_count ?? result.bars_count).toLocaleString('tr-TR')}{' '}
-                    {(selectedRes?.timeframe || result.primary_timeframe || result.timeframe).toUpperCase()} mum
-                    {selectedRes?.warmup_bars ? ` + ${selectedRes.warmup_bars} ısınma` : ''} · {result.source})
-                  </p>
-                </div>
-                {result.data_health && (
-                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-num">
-                    {result.data_health.price_basis && (
-                      <span className="rounded bg-slate-800 border border-slate-700 px-2 py-0.5 text-slate-300">
-                        {result.data_health.price_basis}
-                      </span>
-                    )}
-                    {result.data_health.candle_align && (
-                      <span className="rounded bg-cyan-500/10 border border-cyan-500/30 px-2 py-0.5 text-cyan-300">
-                        {result.data_health.candle_align === 'ny_close' ? 'NY Close (TV)' : 'UTC 00:00'}
-                      </span>
-                    )}
-                    <span className="rounded bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 text-emerald-300">
-                      Hacim %{result.data_health.volume_coverage_pct}
-                    </span>
-                    <span className="rounded bg-blue-500/10 border border-blue-500/30 px-2 py-0.5 text-blue-300">
-                      {result.data_health.spread_mode === 'dynamic_session_spread'
-                        ? `Dinamik Spread (${selectedRes?.shield_stats?.avg_spread_pips ?? '-'}p)`
-                        : 'Sabit Slippage'}
-                    </span>
-                    {result.data_health.news_shield_active && (
-                      <span className="rounded bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 text-amber-300">
-                        Haber Kalkanı ({selectedRes?.shield_stats?.blocked_by_news ?? 0} blok)
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              {result.timeframe_note && (
-                <div className="mb-3 rounded-lg border border-blue-500/35 bg-blue-500/10 px-3 py-1.5 text-[11px] text-blue-200">
-                  {result.timeframe_note}
-                </div>
-              )}
-
-              {result.data_health?.gap_warning && (
-                <div className="mb-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-300">
-                  {result.data_health.gap_warning}
-                </div>
-              )}
-
-              {isMultiResult && result.symbols && (
-                <div className="mb-3 flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-800 bg-[#090e18] p-2">
-                  <span className="text-[11px] text-slate-400 mr-1">Parite Filtresi:</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveSymbolFilter('ALL');
-                      applyStrategyChart(result, selectedRes, 'ALL');
-                    }}
-                    className={`rounded-md border px-2.5 py-0.5 text-[11px] font-medium transition ${
-                      activeSymbolFilter === 'ALL'
-                        ? 'border-blue-500/70 bg-blue-600 text-white'
-                        : 'border-slate-800 bg-[#0d1320] text-slate-300 hover:text-white'
-                    }`}
-                  >
-                    Tümü ({result.symbols.length} Parite)
-                  </button>
-                  {result.symbols.map((sym) => (
-                    <button
-                      key={sym}
-                      type="button"
-                      onClick={() => {
-                        setActiveSymbolFilter(sym);
-                        applyStrategyChart(result, selectedRes, sym);
-                      }}
-                      className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition ${
-                        activeSymbolFilter === sym
-                          ? 'border-cyan-500/70 bg-cyan-600/30 text-cyan-200'
-                          : 'border-slate-800 bg-[#0d1320] text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      {sym}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              <table className="w-full text-left text-xs">
-                <thead>
-                  <tr className="border-b border-slate-800 text-[11px] text-slate-400">
-                    <th className="py-2 pr-3">Strateji</th>
-                    <th className="py-2 pr-3 text-right">Net Kâr</th>
-                    <th className="py-2 pr-3 text-right">Brüt / Komisyon</th>
-                    <th className="py-2 pr-3 text-right">İşlem</th>
-                    <th className="py-2 pr-3 text-right">Win Rate</th>
-                    <th className="py-2 pr-3 text-right">Ort. Kâr / Zarar</th>
-                    <th className="py-2 pr-3 text-right">PF</th>
-                    <th className="py-2 pr-3 text-right">Max DD</th>
-                    <th className="py-2 text-right">Ort. R</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/60 font-num">
-                  {displayedComparison.map((row) => (
-                    <tr
-                      key={row.strategy_id}
-                      onClick={() => {
-                        const found = result.results.find((x) => x.strategy_id === row.strategy_id);
-                        applyStrategyChart(result, found, activeSymbolFilter);
-                      }}
-                      className={`cursor-pointer transition ${
-                        activeResultStrat === row.strategy_id ? 'bg-blue-500/10' : 'hover:bg-slate-800/30'
-                      }`}
-                    >
-                      <td className="py-2.5 pr-3 font-sans font-medium text-white">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span>{row.strategy_name}</span>
-                          {row.timeframe && (
-                            <span className="font-num rounded bg-cyan-500/10 border border-cyan-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300">
-                              {row.timeframe.toUpperCase()}
-                            </span>
-                          )}
-                          {row.sl_tp_label && (
-                            <span className="font-num rounded bg-slate-800/90 border border-slate-700/70 px-1.5 py-0.5 text-[10px] text-slate-300">
-                              {row.sl_tp_label}
-                            </span>
-                          )}
-                        </div>
-                        {row.warning && (
-                          <div className="text-[10px] font-normal text-amber-400 mt-0.5">{row.warning}</div>
-                        )}
-                      </td>
-                      <td
-                        className={`py-2.5 pr-3 text-right font-semibold ${
-                          row.net_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                        }`}
-                      >
-                        <div>
-                          {row.net_pnl >= 0 ? '+' : ''}${row.net_pnl.toFixed(2)}
-                        </div>
-                        <div className="text-[10px] font-normal opacity-80">
-                          {row.net_return_pct >= 0 ? '+' : ''}
-                          {row.net_return_pct.toFixed(2)}%
-                        </div>
-                      </td>
-                      <td className="py-2.5 pr-3 text-right text-[11px]">
-                        <div className={(row.gross_pnl ?? row.net_pnl) >= 0 ? 'text-slate-200' : 'text-rose-300'}>
-                          {(row.gross_pnl ?? row.net_pnl) >= 0 ? '+' : ''}${(row.gross_pnl ?? row.net_pnl).toFixed(0)}
-                        </div>
-                        <div className="text-[10px] text-slate-500">
-                          -${(row.total_fees ?? 0).toFixed(0)} fee
-                        </div>
-                      </td>
-                      <td className="py-2.5 pr-3 text-right text-slate-300">{row.total_trades}</td>
-                      <td className="py-2.5 pr-3 text-right text-blue-300">{row.win_rate_pct.toFixed(1)}%</td>
-                      <td className="py-2.5 pr-3 text-right text-[11px]">
-                        <span className="text-emerald-400">+{row.avg_win_r?.toFixed(2) ?? '-'}R</span>
-                        <span className="text-slate-600"> / </span>
-                        <span className="text-rose-400">{row.avg_loss_r?.toFixed(2) ?? '-'}R</span>
-                        <div className="text-[10px] text-slate-500">Payoff {row.payoff_ratio?.toFixed(2) ?? '-'}x</div>
-                      </td>
-                      <td className="py-2.5 pr-3 text-right text-slate-200">{row.profit_factor.toFixed(2)}</td>
-                      <td className="py-2.5 pr-3 text-right text-amber-400">-{row.max_drawdown_pct.toFixed(2)}%</td>
-                      <td className="py-2.5 text-right text-slate-200">{row.avg_r.toFixed(2)}R</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            {/* Equity Curve */}
-            <div className="rounded-xl border border-slate-800/80 bg-[#0d1320] p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                <div className="text-xs font-semibold text-slate-200">
-                  Tam Dönem Bakiye Eğrisi (Equity Curve)
-                  {isMultiResult && activeSymbolFilter !== 'ALL' ? ` · ${activeSymbolFilter}` : ''}
-                </div>
-                {selectedRes && (
-                  <button
-                    type="button"
-                    disabled={savingDefaults}
-                    onClick={() =>
-                      handleSaveStrategyDefaults(
-                        selectedRes.strategy_id,
-                        selectedRes.params,
-                        selectedRes.timeframe
-                      )
-                    }
-                    className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
-                    title="Seçili stratejinin bu backtest koşusundaki parametrelerini sistem varsayılanı olarak kaydet"
-                  >
-                    <Save className="h-3 w-3" />
-                    Bu Koşuyu Varsayılan Yap ({selectedRes.strategy_name.split(' ')[0]})
-                  </button>
-                )}
-              </div>
-              <EquityChart results={displayedEquityResults} height={240} timezone={timezone} />
-            </div>
-
-            {/* Çoklu Parite Kırılım Tablosu */}
-            {isMultiResult && selectedRes?.symbol_breakdown && selectedRes.symbol_breakdown.length > 0 && (
-              <div className="rounded-xl border border-slate-800/80 bg-[#0d1320] p-4 overflow-x-auto">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 mb-2.5">
-                  Parite Bazlı Performans Kırılımı — {selectedRes.strategy_name}
-                </h3>
-                <table className="w-full text-left text-xs font-num">
-                  <thead>
-                    <tr className="border-b border-slate-800 text-[11px] font-sans text-slate-400">
-                      <th className="py-2 pr-3">Parite</th>
-                      <th className="py-2 pr-3 text-right">İşlem</th>
-                      <th className="py-2 pr-3 text-right">Win Rate</th>
-                      <th className="py-2 pr-3 text-right">Profit Factor</th>
-                      <th className="py-2 pr-3 text-right">Ort. R</th>
-                      <th className="py-2 pr-3 text-right">Max DD</th>
-                      <th className="py-2 pr-3 text-right">Getiri %</th>
-                      <th className="py-2 text-right">Net PnL</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800/50">
-                    {selectedRes.symbol_breakdown.map((sb) => {
-                      const isSelSym = activeSymbolFilter === sb.symbol;
-                      return (
-                        <tr
-                          key={sb.symbol}
-                          onClick={() => {
-                            const next = isSelSym ? 'ALL' : sb.symbol;
-                            setActiveSymbolFilter(next);
-                            applyStrategyChart(result, selectedRes, next);
-                          }}
-                          className={`cursor-pointer transition ${
-                            isSelSym ? 'bg-cyan-500/10' : 'hover:bg-slate-800/30'
-                          }`}
-                        >
-                          <td className="py-2 pr-3 font-sans font-semibold text-white">
-                            {sb.symbol}
-                            {sb.warning && (
-                              <div className="text-[10px] font-normal text-amber-400">{sb.warning}</div>
-                            )}
-                          </td>
-                          <td className="py-2 pr-3 text-right text-slate-300">{sb.metrics.total_trades}</td>
-                          <td className="py-2 pr-3 text-right text-blue-300">
-                            {sb.metrics.win_rate_pct.toFixed(1)}%
-                          </td>
-                          <td className="py-2 pr-3 text-right text-slate-200">
-                            {sb.metrics.profit_factor.toFixed(2)}
-                          </td>
-                          <td className="py-2 pr-3 text-right text-slate-200">
-                            {sb.metrics.avg_r.toFixed(2)}R
-                          </td>
-                          <td className="py-2 pr-3 text-right text-amber-400">
-                            -{sb.metrics.max_drawdown_pct.toFixed(2)}%
-                          </td>
-                          <td
-                            className={`py-2 pr-3 text-right ${
-                              sb.metrics.net_return_pct >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                            }`}
-                          >
-                            {sb.metrics.net_return_pct >= 0 ? '+' : ''}
-                            {sb.metrics.net_return_pct.toFixed(2)}%
-                          </td>
-                          <td
-                            className={`py-2 text-right font-semibold ${
-                              sb.metrics.net_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                            }`}
-                          >
-                            {sb.metrics.net_pnl >= 0 ? '+' : ''}${sb.metrics.net_pnl.toFixed(2)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-
-            {/* Yıllık Kırılım Tablosu */}
-            {selectedRes && displayedYearly.length > 0 && (
-              <div className="rounded-xl border border-slate-800/80 bg-[#0d1320] p-4 overflow-x-auto">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300 mb-2.5">
-                  Yıllık Performans Kırılımı — {selectedRes.strategy_name}
-                  {isMultiResult && activeSymbolFilter !== 'ALL' ? ` (${activeSymbolFilter})` : ''}
-                </h3>
-                <table className="w-full text-left text-xs font-num">
-                  <thead>
-                    <tr className="border-b border-slate-800 text-[11px] font-sans text-slate-400">
-                      <th className="py-2 pr-3">Yıl</th>
-                      <th className="py-2 pr-3 text-right">İşlem</th>
-                      <th className="py-2 pr-3 text-right">Kazanan</th>
-                      <th className="py-2 pr-3 text-right">Win Rate</th>
-                      <th className="py-2 pr-3 text-right">Profit Factor</th>
-                      <th className="py-2 pr-3 text-right">Ort. R</th>
-                      <th className="py-2 pr-3 text-right">Getiri %</th>
-                      <th className="py-2 text-right">Net PnL</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800/50">
-                    {displayedYearly.map((y) => (
-                      <tr key={y.year}>
-                        <td className="py-2 pr-3 font-semibold text-white">{y.year}</td>
-                        <td className="py-2 pr-3 text-right text-slate-300">{y.trades}</td>
-                        <td className="py-2 pr-3 text-right text-slate-400">{y.wins}</td>
-                        <td className="py-2 pr-3 text-right text-blue-300">{y.win_rate_pct.toFixed(1)}%</td>
-                        <td className="py-2 pr-3 text-right text-slate-200">{y.profit_factor.toFixed(2)}</td>
-                        <td className="py-2 pr-3 text-right text-slate-200">{y.avg_r.toFixed(2)}R</td>
-                        <td
-                          className={`py-2 pr-3 text-right ${
-                            y.return_pct >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                          }`}
-                        >
-                          {y.return_pct >= 0 ? '+' : ''}
-                          {y.return_pct.toFixed(2)}%
-                        </td>
-                        <td
-                          className={`py-2 text-right font-semibold ${
-                            y.net_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                          }`}
-                        >
-                          {y.net_pnl >= 0 ? '+' : ''}${y.net_pnl.toFixed(2)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+            <BacktestSummaryTables
+              result={result}
+              selectedRes={selectedRes}
+              activeResultStrat={activeResultStrat}
+              isMultiResult={isMultiResult}
+              activeSymbolFilter={activeSymbolFilter}
+              displayedComparison={displayedComparison}
+              displayedEquityResults={displayedEquityResults}
+              displayedYearly={displayedYearly}
+              savingDefaults={savingDefaults}
+              timezone={timezone}
+              onSelectSymbolFilter={(sym) => {
+                setActiveSymbolFilter(sym);
+                applyStrategyChart(result, selectedRes, sym);
+              }}
+              onSelectStrategyRow={(found) => {
+                applyStrategyChart(result, found, activeSymbolFilter);
+              }}
+              onSaveStrategyDefaults={handleSaveStrategyDefaults}
+            />
 
             {/* Seçili Strateji Ortak Grafik Paneli & Etiket Sekmeli İşlem Geçmişi */}
             {selectedRes && (() => {
@@ -2271,308 +1916,32 @@ export const BacktestStudio: React.FC<Props> = ({
                   />
 
                   {/* İşlem Geçmişi & Backtest'e Özel Etiket Sekmeleri */}
-                  <div className="rounded-xl border border-slate-800/80 bg-[#0d1320] p-4 space-y-3 overflow-x-auto">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                        İşlem Geçmişi — {selectedRes.strategy_name}
-                        {isMultiResult && activeSymbolFilter !== 'ALL' ? ` · ${activeSymbolFilter}` : ''} ({tradesList.length} / {allStratTrades.length})
-                      </h3>
-
-                      <button
-                        type="button"
-                        onClick={() => setNewTagOpen((o) => !o)}
-                        className="inline-flex items-center gap-1 rounded-md border border-blue-500/40 bg-blue-500/10 px-2.5 py-1 text-[11px] font-medium text-blue-300 hover:bg-blue-500/20"
-                      >
-                        <Plus className="h-3 w-3" />
-                        Etiket Sekmesi Ekle
-                      </button>
-                    </div>
-
-                    {/* Yeni Özel Etiket Sekmesi Oluşturucu */}
-                    {newTagOpen && (
-                      <div className="rounded-lg border border-slate-800 bg-[#090e18] p-2.5 space-y-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <input
-                            value={newTagName}
-                            onChange={(e) => setNewTagName(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                e.preventDefault();
-                                void handleCreateRunTag(newTagName, newTagColor);
-                              }
-                            }}
-                            placeholder="Yeni etiket adı (örn. Asya Seansı, İkinci Retest)"
-                            className="flex-1 min-w-[180px] rounded border border-slate-700 bg-[#070b12] px-2.5 py-1 text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
-                          />
-                          <div className="flex items-center gap-1">
-                            {Object.keys(TAG_COLOR_STYLES).map((clr) => (
-                              <button
-                                key={clr}
-                                type="button"
-                                onClick={() => setNewTagColor(clr)}
-                                className={`h-5 w-5 rounded-full border-2 transition ${
-                                  clr === 'blue'
-                                    ? 'bg-blue-500'
-                                    : clr === 'emerald'
-                                      ? 'bg-emerald-500'
-                                      : clr === 'rose'
-                                        ? 'bg-rose-500'
-                                        : clr === 'amber'
-                                          ? 'bg-amber-500'
-                                          : clr === 'purple'
-                                            ? 'bg-purple-500'
-                                            : 'bg-cyan-500'
-                                } ${newTagColor === clr ? 'border-white scale-110' : 'border-transparent opacity-60'}`}
-                                title={clr}
-                              />
-                            ))}
-                          </div>
-                          <button
-                            type="button"
-                            disabled={!newTagName.trim()}
-                            onClick={() => handleCreateRunTag(newTagName, newTagColor)}
-                            className="rounded-md bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-40"
-                          >
-                            Ekle
-                          </button>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-                          <span className="text-slate-500">Hazır Şablonlar:</span>
-                          {QUICK_TAG_PRESETS.filter((p) => !runTags.some((rt) => rt.name === p.name)).map((p) => (
-                            <button
-                              key={p.name}
-                              type="button"
-                              onClick={() => handleCreateRunTag(p.name, p.color)}
-                              className={`rounded-full border px-2 py-0.5 hover:brightness-125 ${TAG_COLOR_STYLES[p.color]}`}
-                            >
-                              + {p.name}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Backtest'e Özel Etiket Sekmeleri */}
-                    <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-800/80 pb-2.5">
-                      {(
-                        [
-                          { id: 'ALL', label: 'Tümü', count: allStratTrades.length },
-                          {
-                            id: 'TAGGED',
-                            label: 'Etiketli',
-                            count: allStratTrades.filter((t) => (t.tags || []).length > 0).length,
-                          },
-                          {
-                            id: 'UNTAGGED',
-                            label: 'Etiketsiz',
-                            count: allStratTrades.filter((t) => (t.tags || []).length === 0).length,
-                          },
-                        ] as const
-                      ).map((tab) => (
-                        <button
-                          key={tab.id}
-                          type="button"
-                          onClick={() => setActiveTagTab(tab.id)}
-                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
-                            activeTagTab === tab.id
-                              ? 'border-blue-500/60 bg-blue-600 text-white'
-                              : 'border-slate-800 bg-[#090e18] text-slate-400 hover:text-white'
-                          }`}
-                        >
-                          <span>{tab.label}</span>
-                          <span className="font-num text-[10px] opacity-80">{tab.count}</span>
-                        </button>
-                      ))}
-
-                      {runTags.map((rt) => {
-                        const cnt = allStratTrades.filter((t) => (t.tags || []).includes(rt.name)).length;
-                        const isActive = activeTagTab === rt.name;
-                        const clrCls = TAG_COLOR_STYLES[rt.color] || TAG_COLOR_STYLES.blue;
-                        return (
-                          <div
-                            key={rt.name}
-                            className={`inline-flex items-center rounded-lg border text-[11px] font-medium transition ${
-                              isActive
-                                ? `${clrCls} ring-1 ring-white/25`
-                                : 'border-slate-800 bg-[#090e18] text-slate-300 hover:border-slate-600'
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              onClick={() => setActiveTagTab(rt.name)}
-                              className="inline-flex items-center gap-1.5 px-2.5 py-1"
-                            >
-                              <span>{rt.name}</span>
-                              <span className="font-num text-[10px] opacity-80">{cnt}</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteRunTag(rt.name)}
-                              className="pr-1.5 pl-0.5 text-slate-500 hover:text-rose-400"
-                              title={`"${rt.name}" etiket sekmesini kaldır`}
-                            >
-                              <X className="h-3 w-3" />
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    {/* Aktif Etiket Sekmesi Mini Performans Özeti */}
-                    {activeTagTab !== 'ALL' && tradesList.length > 0 && (
-                      <div className="flex flex-wrap items-center gap-4 rounded-lg border border-slate-800 bg-[#090e18] px-3 py-1.5 text-[11px] font-num">
-                        <span className="font-sans text-slate-400">
-                          Sekme Özeti (<b className="text-slate-200">{activeTagTab}</b>):
-                        </span>
-                        <span className="text-slate-300">{tradesList.length} işlem</span>
-                        <span className="text-blue-300">WR %{tabWr.toFixed(1)}</span>
-                        <span className={tabNetPnl >= 0 ? 'text-emerald-400 font-semibold' : 'text-rose-400 font-semibold'}>
-                          Net {tabNetPnl >= 0 ? '+' : ''}${tabNetPnl.toFixed(2)}
-                        </span>
-                        <span className="text-slate-300">Ort. {tabAvgR.toFixed(2)}R</span>
-                      </div>
-                    )}
-
-                    <table className="w-full text-left text-xs">
-                      <thead>
-                        <tr className="border-b border-slate-800 text-[11px] text-slate-500">
-                          <th className="py-2 pr-2"># / UID</th>
-                          {isMultiResult && <th className="py-2 pr-3">Parite</th>}
-                          <th className="py-2 pr-3">Tarih ({getTimezoneShortLabel(timezone)})</th>
-                          <th className="py-2 pr-3">Yön</th>
-                          <th className="py-2 pr-3 text-right">Giriş / Çıkış</th>
-                          <th className="py-2 pr-3">Neden</th>
-                          <th className="py-2 pr-3">Etiketler</th>
-                          <th className="py-2 pr-3 text-right">R (MFE)</th>
-                          <th className="py-2 pr-3 text-right">Net PnL</th>
-                          <th className="py-2 text-right">AI</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/50 font-num">
-                        {tradesList
-                          .slice(-200)
-                          .reverse()
-                          .map((t) => {
-                            const isSel =
-                              (currentTr?.trade_uid && t.trade_uid && currentTr.trade_uid === t.trade_uid) ||
-                              currentTr?.id === t.id;
-                            return (
-                              <tr
-                                key={t.trade_uid || t.id}
-                                onClick={() => handleSelectTrade(t)}
-                                className={`cursor-pointer transition ${
-                                  isSel
-                                    ? 'bg-blue-500/15 ring-1 ring-inset ring-blue-500/40'
-                                    : 'hover:bg-slate-800/35'
-                                }`}
-                              >
-                                <td className="py-2 pr-2">
-                                  <div className="text-slate-300">#{t.id}</div>
-                                  {t.timeframe && (
-                                    <div className="text-[9px] text-cyan-400/80">{t.timeframe.toUpperCase()}</div>
-                                  )}
-                                </td>
-                                {isMultiResult && (
-                                  <td className="py-2 pr-3 font-sans font-semibold text-cyan-300">
-                                    {t.symbol}
-                                  </td>
-                                )}
-                                <td className="py-2 pr-3 text-slate-400 whitespace-nowrap">
-                                  {formatDateTimeInTz(t.entry_time, timezone)}
-                                </td>
-                                <td className="py-2 pr-3">
-                                  <span className={t.direction === 'BUY' ? 'text-emerald-400' : 'text-rose-400'}>
-                                    {t.direction}
-                                  </span>
-                                </td>
-                                <td className="py-2 pr-3 text-right text-slate-200 whitespace-nowrap">
-                                  {t.entry_price} → <span className="text-slate-400">{t.exit_price}</span>
-                                </td>
-                                <td className="py-2 pr-3 font-sans text-slate-400">{t.exit_reason}</td>
-                                <td className="py-2 pr-3 font-sans">
-                                  <div className="flex flex-wrap items-center gap-1">
-                                    {(t.tags || []).map((tg) => (
-                                      <span
-                                        key={tg}
-                                        className={`rounded-full border px-1.5 py-0.5 text-[9px] ${
-                                          TAG_COLOR_STYLES[tagColorMap[tg] || 'blue']
-                                        }`}
-                                      >
-                                        {tg}
-                                      </span>
-                                    ))}
-                                    {t.note && (
-                                      <span
-                                        className="rounded bg-slate-800 px-1 py-0.5 text-[9px] text-slate-400"
-                                        title={t.note}
-                                      >
-                                        Not
-                                      </span>
-                                    )}
-                                  </div>
-                                </td>
-                                <td className="py-2 pr-3 text-right whitespace-nowrap">
-                                  <span className="text-slate-200">{t.r_multiple}R</span>
-                                  {t.mfe_r != null && (
-                                    <div className="text-[9px] text-emerald-400/80">+{t.mfe_r}R</div>
-                                  )}
-                                </td>
-                                <td
-                                  className={`py-2 pr-3 text-right font-semibold whitespace-nowrap ${
-                                    t.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
-                                  }`}
-                                >
-                                  {t.pnl >= 0 ? '+' : ''}${t.pnl.toFixed(2)}
-                                </td>
-                                <td
-                                  className="py-2 text-right whitespace-nowrap"
-                                  onClick={(e) => e.stopPropagation()}
-                                >
-                                  {t.trade_uid && (
-                                    <div className="inline-flex items-center gap-1">
-                                      <button
-                                        type="button"
-                                        onClick={() => handleShareTradeLink(t)}
-                                        className="rounded border border-blue-500/35 bg-blue-500/10 p-1 text-blue-300 hover:bg-blue-500/25"
-                                        title="İşlem paylaşım linkini kopyala"
-                                      >
-                                        <Link2 className="h-3 w-3" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleCopyUid(t.trade_uid!)}
-                                        className="rounded border border-slate-800 p-1 text-slate-400 hover:border-blue-500 hover:text-white"
-                                        title={`UID kopyala: ${t.trade_uid}`}
-                                      >
-                                        <Copy className="h-3 w-3" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        disabled={loadingDossierUid === t.trade_uid}
-                                        onClick={() => handleCopyAiPrompt(t.trade_uid!, false)}
-                                        className="rounded border border-purple-500/35 bg-purple-500/10 p-1 text-purple-300 hover:bg-purple-500/25 disabled:opacity-40"
-                                        title="AI analiz paketini kopyala"
-                                      >
-                                        <Sparkles className="h-3 w-3" />
-                                      </button>
-                                    </div>
-                                  )}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        {tradesList.length === 0 && (
-                          <tr>
-                            <td colSpan={isMultiResult ? 10 : 9} className="py-6 text-center font-sans text-slate-500">
-                              {activeTagTab === 'ALL'
-                                ? 'Bu pencerede giriş şartlarını karşılayan işlem oluşmadı.'
-                                : `"${activeTagTab}" sekmesinde henüz işlem yok.`}
-                            </td>
-                          </tr>
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
+                  <BacktestTradesTable
+                    selectedRes={selectedRes}
+                    isMultiResult={isMultiResult}
+                    activeSymbolFilter={activeSymbolFilter}
+                    tradesList={tradesList}
+                    allStratTrades={allStratTrades}
+                    currentTr={currentTr}
+                    loadingDossierUid={loadingDossierUid}
+                    runTags={runTags}
+                    tagColorMap={tagColorMap}
+                    activeTagTab={activeTagTab}
+                    setActiveTagTab={setActiveTagTab}
+                    newTagOpen={newTagOpen}
+                    setNewTagOpen={setNewTagOpen}
+                    newTagName={newTagName}
+                    setNewTagName={setNewTagName}
+                    newTagColor={newTagColor}
+                    setNewTagColor={setNewTagColor}
+                    timezone={timezone}
+                    handleCreateRunTag={handleCreateRunTag}
+                    handleDeleteRunTag={handleDeleteRunTag}
+                    handleSelectTrade={handleSelectTrade}
+                    handleCopyUid={handleCopyUid}
+                    handleShareTradeLink={handleShareTradeLink}
+                    handleCopyAiPrompt={handleCopyAiPrompt}
+                  />
                 </>
               );
             })()}
@@ -2580,84 +1949,14 @@ export const BacktestStudio: React.FC<Props> = ({
         )}
       </div>
 
-      {/* AI İşlem Analiz Paketi (Dossier) Önizleme Modalı */}
-      {dossierModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
-          onClick={() => setDossierModal(null)}
-        >
-          <div
-            className="w-full max-w-3xl max-h-[86vh] flex flex-col rounded-xl border border-slate-700 bg-[#0d1320] overflow-hidden shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-              <div>
-                <div className="flex items-center gap-2 text-sm font-semibold text-white">
-                  <Sparkles className="h-4 w-4 text-purple-400" />
-                  AI İşlem Analiz Paketi
-                </div>
-                <div className="font-num text-[11px] text-cyan-300 mt-0.5">
-                  {dossierModal.dossier.trade_uid} · {dossierModal.dossier.symbol} ·{' '}
-                  {dossierModal.dossier.timeframe.toUpperCase()} · {dossierModal.dossier.sl_tp_policy}
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await navigator.clipboard.writeText(dossierModal.ai_prompt);
-                    showToast('AI analiz promptu panoya kopyalandı');
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-purple-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-purple-500"
-                >
-                  <Copy className="h-3.5 w-3.5" />
-                  Tüm Promptu Kopyala
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDossierModal(null)}
-                  className="rounded-lg border border-slate-700 p-1.5 text-slate-400 hover:text-white"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            </div>
-
-            <div className="p-4 overflow-y-auto space-y-3">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs font-num">
-                <div className="rounded-lg border border-slate-800 bg-[#090e18] p-2.5">
-                  <div className="text-[10px] font-sans text-slate-500">Sonuç / R</div>
-                  <div className={dossierModal.dossier.trade.pnl >= 0 ? 'text-emerald-400 font-bold' : 'text-rose-400 font-bold'}>
-                    {dossierModal.dossier.trade.pnl >= 0 ? '+' : ''}${dossierModal.dossier.trade.pnl.toFixed(2)} ({dossierModal.dossier.trade.r_multiple}R)
-                  </div>
-                </div>
-                <div className="rounded-lg border border-slate-800 bg-[#090e18] p-2.5">
-                  <div className="text-[10px] font-sans text-slate-500">MFE / MAE</div>
-                  <div>
-                    <span className="text-emerald-400">+{dossierModal.dossier.trade.mfe_r ?? '-'}R</span>
-                    <span className="text-slate-600"> / </span>
-                    <span className="text-rose-400">{dossierModal.dossier.trade.mae_r ?? '-'}R</span>
-                  </div>
-                </div>
-                <div className="rounded-lg border border-slate-800 bg-[#090e18] p-2.5">
-                  <div className="text-[10px] font-sans text-slate-500">Planlanan R:R / Risk</div>
-                  <div className="text-slate-200">
-                    {dossierModal.dossier.trade.planned_rr}R ({dossierModal.dossier.trade.risk_pips}p)
-                  </div>
-                </div>
-                <div className="rounded-lg border border-slate-800 bg-[#090e18] p-2.5">
-                  <div className="text-[10px] font-sans text-slate-500">OHLCV Penceresi</div>
-                  <div className="text-cyan-300">{dossierModal.dossier.ohlcv_window.length} mum</div>
-                </div>
-              </div>
-
-              <pre className="rounded-lg border border-slate-800 bg-[#070b12] p-3 text-[11px] font-num text-slate-300 whitespace-pre-wrap overflow-x-auto max-h-[48vh]">
-                {dossierModal.ai_prompt}
-              </pre>
-            </div>
-          </div>
-        </div>
-      )}
+      <TradeDossierModal
+        dossierModal={dossierModal}
+        onClose={() => setDossierModal(null)}
+        onCopyPrompt={async (prompt) => {
+          await navigator.clipboard.writeText(prompt);
+          showToast('AI analiz promptu panoya kopyalandı');
+        }}
+      />
     </div>
   );
 };

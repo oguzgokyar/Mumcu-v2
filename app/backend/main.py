@@ -12,6 +12,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -58,6 +59,7 @@ def create_app(
                     pass
             if bg_enabled:
                 await ctx.router.stop_ws()
+            await ctx.router.aclose()
 
     app = FastAPI(
         title="SMC Studio API",
@@ -118,6 +120,7 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
 
     app.include_router(api_router)
 

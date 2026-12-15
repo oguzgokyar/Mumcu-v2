@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from datetime import datetime, timezone
@@ -33,6 +34,27 @@ class BiquoteRestProvider(MarketDataProvider):
     def __init__(self, base_url: str = BIQUOTE_BASE, timeout: float = 10.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._client is None or self._client.is_closed or self._client_loop is not loop:
+            self._client = httpx.AsyncClient(
+                timeout=self.timeout,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+            self._client_loop = loop
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            try:
+                await self._client.aclose()
+            except Exception:
+                pass
+        self._client = None
+        self._client_loop = None
 
     @staticmethod
     def _wire_symbol(symbol: str) -> str:
@@ -44,10 +66,10 @@ class BiquoteRestProvider(MarketDataProvider):
         wire = self._wire_symbol(norm)
         url = f"{self.base_url}/{wire}"
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                resp = await client.get(url)
-                resp.raise_for_status()
-                data = resp.json()
+            client = self._get_client()
+            resp = await client.get(url)
+            resp.raise_for_status()
+            data = resp.json()
         except Exception as exc:
             logger.debug("Biquote quote hatası (%s): %s", norm, exc)
             return None
@@ -92,10 +114,10 @@ class BiquoteRestProvider(MarketDataProvider):
         interval = INTERVAL_MAP.get(timeframe.lower(), "15m")
         url = f"{self.base_url}/{wire}/ohlc"
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                resp = await client.get(url, params={"interval": interval, "limit": limit})
-                resp.raise_for_status()
-                raw = resp.json()
+            client = self._get_client()
+            resp = await client.get(url, params={"interval": interval, "limit": limit})
+            resp.raise_for_status()
+            raw = resp.json()
         except Exception as exc:
             logger.debug("Biquote OHLC hatası (%s %s): %s", norm, interval, exc)
             return []

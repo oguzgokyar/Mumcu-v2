@@ -252,14 +252,18 @@ export const MultiScanner: React.FC<Props> = ({
               {stratCols.map((sc) => {
                 const colTf = resolveCellTimeframe(sc.id, undefined, sc.timeframe);
                 return (
-                  <th key={sc.id} className="py-3 px-3 text-center min-w-[165px]">
-                    <div className="inline-flex items-center gap-1.5 text-slate-200 normal-case font-semibold text-xs">
-                      <span>{sc.name}</span>
-                      <span className="font-num rounded bg-cyan-500/10 border border-cyan-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300">
+                  <th
+                    key={sc.id}
+                    style={{ maxWidth: 260 }}
+                    className="py-3 px-3 text-center min-w-[165px] max-w-[260px]"
+                  >
+                    <div className="inline-flex max-w-full items-center justify-center gap-1.5 text-slate-200 normal-case font-semibold text-xs">
+                      <span className="truncate">{sc.name}</span>
+                      <span className="shrink-0 font-num rounded bg-cyan-500/10 border border-cyan-500/30 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300">
                         {colTf.toUpperCase()}
                       </span>
                     </div>
-                    <div className="text-[10px] text-slate-500 font-normal">{sc.category}</div>
+                    <div className="text-[10px] text-slate-500 font-normal truncate">{sc.category}</div>
                   </th>
                 );
               })}
@@ -273,12 +277,7 @@ export const MultiScanner: React.FC<Props> = ({
               return (
                 <tr key={r.symbol} className="hover:bg-slate-800/25 transition">
                   <td className="py-3 px-4">
-                    <div className="flex items-center gap-2">
-                      <span className="font-semibold text-white">{r.symbol}</span>
-                      <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] uppercase text-slate-400">
-                        {r.asset_class}
-                      </span>
-                    </div>
+                    <div className="font-semibold text-white">{r.symbol}</div>
                     <div className="text-[11px] text-slate-500">{r.name}</div>
                   </td>
 
@@ -302,7 +301,11 @@ export const MultiScanner: React.FC<Props> = ({
                     const cell = r.cells[sc.id];
                     if (!cell) {
                       return (
-                        <td key={sc.id} className="py-3 px-3 text-center text-slate-600">
+                        <td
+                          key={sc.id}
+                          style={{ maxWidth: 260 }}
+                          className="py-3 px-3 text-center text-slate-600 max-w-[260px]"
+                        >
                           —
                         </td>
                       );
@@ -319,13 +322,17 @@ export const MultiScanner: React.FC<Props> = ({
                           : 'border-slate-800 bg-[#090e18] text-slate-400';
 
                     return (
-                      <td key={sc.id} className="py-2.5 px-2.5 text-center">
+                      <td
+                        key={sc.id}
+                        style={{ maxWidth: 260 }}
+                        className="py-2.5 px-2.5 text-center max-w-[260px]"
+                      >
                         <button
                           onClick={() =>
                             onOpenLive(r.symbol, sc.id, resolveCellTimeframe(sc.id, cell.timeframe, sc.timeframe))
                           }
                           title={cell.reason}
-                          className={`w-full rounded-lg border px-2.5 py-1.5 transition hover:brightness-125 ${cls}`}
+                          className={`w-full max-w-[240px] mx-auto block overflow-hidden rounded-lg border px-2.5 py-1.5 transition hover:brightness-125 ${cls}`}
                         >
                           <div className="flex items-center justify-between gap-1 font-num text-xs font-semibold">
                             <span>{isBuy || isSell ? cell.setup : cell.stage_code}</span>

@@ -25,6 +25,8 @@ class MultiAssetScanner:
         self.router = router
         self.registry = registry
         self.clock = clock or SystemClock()
+        # Kapanmış mum bazlı SMC önbelleği: (symbol, tf, last_closed_ts, bar_count) -> smc_cache
+        self._smc_memo: dict[tuple[str, str, str, int], dict[tuple[int, bool], dict[str, Any]]] = {}
         self.last_snapshot: dict[str, Any] = {
             "updated_at": None,
             "timeframe": "15m",
@@ -44,15 +46,27 @@ class MultiAssetScanner:
     ) -> tuple[dict[str, Any], list[StrategyDecision]]:
         norm = normalize_symbol(symbol)
         spec = infer_instrument_spec(norm)
-        bars, src = await self.router.get_bars(norm, timeframe=timeframe, limit=limit, closed_only=False)
-        tick = await self.router.get_realtime_tick(norm, max_age_seconds=15.0, allow_fallback_cache=True)
+        (bars, src), tick = await asyncio.gather(
+            self.router.get_bars(norm, timeframe=timeframe, limit=limit, closed_only=False),
+            self.router.get_realtime_tick(norm, max_age_seconds=15.0, allow_fallback_cache=True),
+        )
 
         closed = closed_only_bars(bars)
         live_price = tick.mid if tick else (bars[-1].close if bars else 0.0)
         prev_close = closed[-2].close if len(closed) >= 2 else (closed[-1].close if closed else live_price)
         change_pct = ((live_price - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
 
-        shared_cache: dict[tuple[int, bool], dict[str, Any]] = {}
+        # Kapanmış son mum değişmediyse SMC hesaplarını yeniden kullan (%100 sıfır look-ahead)
+        if closed:
+            memo_key = (norm, timeframe.lower(), closed[-1].timestamp.isoformat(), len(closed))
+            shared_cache = self._smc_memo.get(memo_key)
+            if shared_cache is None:
+                if len(self._smc_memo) >= 128:
+                    self._smc_memo.clear()
+                shared_cache = {}
+                self._smc_memo[memo_key] = shared_cache
+        else:
+            shared_cache = {}
         cells: dict[str, dict[str, Any]] = {}
         decisions: list[StrategyDecision] = []
 
@@ -201,14 +215,21 @@ class MultiAssetScanner:
         merged_rows: dict[str, dict[str, Any]] = {}
         strat_col_by_id: dict[str, dict[str, Any]] = {}
 
-        for tf_key, grp_sids in tf_groups.items():
-            sub_snap, sub_decs = await self.scan_matrix(
-                symbols=symbols,
-                strategy_ids=grp_sids,
-                timeframe=tf_key,
-                strategy_params=strategy_params,
-                tp_r_multiple=tp_r_multiple,
+        tf_items = list(tf_groups.items())
+        sub_results = await asyncio.gather(
+            *(
+                self.scan_matrix(
+                    symbols=symbols,
+                    strategy_ids=grp_sids,
+                    timeframe=tf_key,
+                    strategy_params=strategy_params,
+                    tp_r_multiple=tp_r_multiple,
+                )
+                for tf_key, grp_sids in tf_items
             )
+        )
+
+        for sub_snap, sub_decs in sub_results:
             decisions.extend(sub_decs)
             for sc in sub_snap.get("strategies") or []:
                 strat_col_by_id[sc["id"]] = sc

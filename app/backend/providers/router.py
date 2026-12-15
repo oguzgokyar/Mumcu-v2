@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Literal
 
@@ -34,6 +35,7 @@ class MarketDataRouter:
         )
         self._bar_cache: dict[tuple[str, str, str, int], tuple[float, list[OHLCVBar]]] = {}
         self._quote_cache: dict[str, Tick] = {}
+        self._inflight_bars: dict[tuple[str, str, str, int], asyncio.Task[tuple[list[OHLCVBar], str]]] = {}
 
     def start_ws(self, symbols: list[str]) -> None:
         biquote_syms = [
@@ -47,6 +49,12 @@ class MarketDataRouter:
 
     async def stop_ws(self) -> None:
         await self.biquote_ws.stop()
+
+    async def aclose(self) -> None:
+        if hasattr(self.biquote_rest, "aclose"):
+            await self.biquote_rest.aclose()
+        if hasattr(self.yahoo, "aclose"):
+            await self.yahoo.aclose()
 
     async def ensure_subscribed(self, symbols: list[str]) -> None:
         biquote_syms = [
@@ -125,12 +133,48 @@ class MarketDataRouter:
                 bars = cached_bars[:-1] if (closed_only and cached_bars[-1].is_open) else list(cached_bars)
                 return bars, "cache"
 
+        # Singleflight: aynı (symbol, tf, source, limit) için eşzamanlı dış API çağrılarını birleştir
+        if cache_ttl_seconds > 0:
+            existing = self._inflight_bars.get(cache_key)
+            if existing is not None and not existing.done():
+                raw_bars, used_src = await asyncio.shield(existing)
+                out = raw_bars[:-1] if (closed_only and raw_bars and raw_bars[-1].is_open) else list(raw_bars)
+                return out, used_src
+
+            async def _fetch_once() -> tuple[list[OHLCVBar], str]:
+                return await self._fetch_bars_uncached(norm, tf, limit=limit, source=source, csv_name=csv_name, cache_key=cache_key)
+
+            task = asyncio.create_task(_fetch_once())
+            self._inflight_bars[cache_key] = task
+            try:
+                raw_bars, used_src = await asyncio.shield(task)
+            finally:
+                if self._inflight_bars.get(cache_key) is task:
+                    self._inflight_bars.pop(cache_key, None)
+            out = raw_bars[:-1] if (closed_only and raw_bars and raw_bars[-1].is_open) else list(raw_bars)
+            return out, used_src
+
+        raw_bars, used_src = await self._fetch_bars_uncached(norm, tf, limit=limit, source=source, csv_name=csv_name, cache_key=cache_key)
+        out = raw_bars[:-1] if (closed_only and raw_bars and raw_bars[-1].is_open) else list(raw_bars)
+        return out, used_src
+
+    async def _fetch_bars_uncached(
+        self,
+        norm: str,
+        tf: str,
+        *,
+        limit: int,
+        source: Literal["auto", "biquote", "yahoo", "csv"],
+        csv_name: str | None,
+        cache_key: tuple[str, str, str, int],
+    ) -> tuple[list[OHLCVBar], str]:
+        now = time.time()
         spec = infer_instrument_spec(norm)
         bars: list[OHLCVBar] = []
         used_source = source
 
         if source == "csv":
-            bars = await self.csv.fetch_bars(norm, tf, limit=limit, closed_only=closed_only, csv_name=csv_name)
+            bars = await self.csv.fetch_bars(norm, tf, limit=limit, closed_only=False, csv_name=csv_name)
             used_source = "csv"
         elif source == "biquote":
             bars = await self.biquote_rest.fetch_bars(norm, tf, limit=limit, closed_only=False)
@@ -157,8 +201,6 @@ class MarketDataRouter:
 
         if bars:
             self._bar_cache[cache_key] = (now, list(bars))
-            if closed_only and bars[-1].is_open:
-                bars = bars[:-1]
             # Quote cache boşsa son mum kapanışıyla yedek bilgi tut (kararlarda tazelik kontrolü ayrıdır)
             if norm not in self._quote_cache:
                 last = bars[-1]

@@ -9,7 +9,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  AllStrategiesDecisionsCard,
   StrategyDecisionSummaryBlock,
   getDecisionSetupBadgeClass,
 } from '../components/CockpitCards';
@@ -384,17 +383,45 @@ export const LiveCockpit: React.FC<Props> = ({
               </button>
             </div>
 
-            <select
-              value={strategyId}
-              onChange={(e) => onSelectStrategy(e.target.value)}
-              className="w-full rounded-lg border border-slate-800 bg-[#070b12] px-2.5 py-1.5 text-xs text-slate-100 focus:border-blue-500 focus:outline-none mb-3"
-            >
-              {strategies.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name} {s.recommended_timeframe ? `[${s.recommended_timeframe.toUpperCase()}]` : ''}
-                </option>
-              ))}
-            </select>
+            <div className="grid grid-cols-2 gap-1.5 mb-3">
+              {strategies.map((s) => {
+                const dec = data?.all_decisions?.find((d) => d.strategy_id === s.id);
+                const isSelected = s.id === strategyId;
+                const scoreBadgeCls =
+                  dec?.setup === 'BUY'
+                    ? 'bg-emerald-500/15 text-emerald-400'
+                    : dec?.setup === 'SELL'
+                      ? 'bg-rose-500/15 text-rose-400'
+                      : dec && dec.score >= 70
+                        ? 'bg-emerald-500/15 text-emerald-400'
+                        : dec && dec.score >= 40
+                          ? 'bg-amber-500/15 text-amber-300'
+                          : 'bg-slate-800 text-slate-400';
+
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => onSelectStrategy(s.id)}
+                    title={dec?.reason ? `${s.name} — ${dec.reason}` : s.name}
+                    className={`flex items-center justify-between gap-1.5 rounded-lg border px-2 py-1.5 text-left transition ${
+                      isSelected
+                        ? 'border-blue-500/60 bg-blue-500/15 text-white'
+                        : 'border-slate-800/80 bg-[#090e18] text-slate-300 hover:border-slate-700 hover:text-white'
+                    }`}
+                  >
+                    <span className="text-[11px] font-medium leading-tight line-clamp-2 min-w-0">
+                      {s.name}
+                    </span>
+                    <span
+                      className={`shrink-0 font-num text-[11px] font-semibold px-1.5 py-0.5 rounded ${scoreBadgeCls}`}
+                    >
+                      {dec ? dec.score : '—'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
 
             {showParams && currentStrat && (
               <div className="mb-3 rounded-lg border border-slate-800 bg-[#070b12] p-2.5">
@@ -516,14 +543,6 @@ export const LiveCockpit: React.FC<Props> = ({
               </div>
             </div>
           )}
-
-          {/* Bu Semboldeki Tüm Stratejiler (Sinyaller Sayfası ile Ortak Bileşen) */}
-          <AllStrategiesDecisionsCard
-            title={`${symbol} · Tüm Stratejiler`}
-            decisions={data?.all_decisions || []}
-            selectedStrategyId={strategyId}
-            onSelectStrategy={onSelectStrategy}
-          />
         </div>
       </div>
     </div>
