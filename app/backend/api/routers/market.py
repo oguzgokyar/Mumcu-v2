@@ -188,6 +188,8 @@ async def market_live_view(
         strategy_id=strategy_id,
         live_price=live_price,
         tp_r_multiple=ap_cfg.tp_r_multiple,
+        router=ctx.router,
+        is_live=True,
     )
 
     open_positions = [

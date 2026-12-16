@@ -91,6 +91,7 @@ class StrategyContext:
     tp_r_multiple: float = 2.0
     params: dict[str, Any] = field(default_factory=dict)
     smc_cache: dict[tuple[int, bool], dict[str, Any]] = field(default_factory=dict)
+    htf_bars: dict[str, list[OHLCVBar]] = field(default_factory=dict)  # İsteğe bağlı kapanmış üst TF mumları
 
 
 class BaseStrategy(ABC):
@@ -135,6 +136,27 @@ class BaseStrategy(ABC):
             "defaults": defaults,
             "fields": fields_meta,
         }
+
+    def required_htf_timeframes(self, params: dict[str, Any] | None = None) -> list[str]:
+        """Üst zaman dilimi (MTF) verisi isteyen stratejiler için gereken kapanmış TF listesi."""
+        return []
+
+    def make_backtest_signal_fn(
+        self,
+        bars: list[OHLCVBar],
+        req: Any,
+        params: dict[str, Any],
+        cache: Any,
+        *,
+        timeframe: str,
+        htf_datasets: dict[str, list[OHLCVBar]] | None = None,
+    ) -> tuple[Any, Any] | None:
+        """
+        Modüler O(N) sıfır look-ahead backtest sinyal kancası.
+        Alt sınıf tanımlarsa backtest motoru doğrudan bunu kullanır; tanımlamazsa
+        yerleşik tablo veya kayan pencereli genel yol devreye girer.
+        """
+        return None
 
     @abstractmethod
     def evaluate(self, ctx: StrategyContext) -> StrategyDecision:

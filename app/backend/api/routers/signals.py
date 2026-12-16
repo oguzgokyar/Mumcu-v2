@@ -171,6 +171,8 @@ async def get_signals_cockpit(
             tp_r_multiple=ap_cfg.tp_r_multiple,
             cutoff_time=causal_cutoff,
             visible_start_time=vis_start,
+            router=ctx.router,
+            is_live=is_live,
         )
 
         # Kendi stratejisi seçiliyse ve kayıt anı sinyal snapshot'ı varsa açıklamayı zenginleştir
@@ -315,6 +317,8 @@ async def get_signals_cockpit(
         tp_r_multiple=ap_cfg.tp_r_multiple,
         cutoff_time=causal_cutoff,
         visible_start_time=vis_start,
+        router=ctx.router,
+        is_live=is_live,
     )
 
     if selected_sid == own_strategy_id and eff_tf == own_tf:

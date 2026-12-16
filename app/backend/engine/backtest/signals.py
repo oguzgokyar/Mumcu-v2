@@ -71,6 +71,7 @@ def _make_causal_signal_fn(
     params: dict[str, Any],
     cache: _CausalPrecomputeCache,
     timeframe: str | None = None,
+    htf_datasets: dict[str, list[OHLCVBar]] | None = None,
 ):
     """
     Her bar i için yalnızca i anında gerçekten bilinebilen (confirmed_idx <= i,
@@ -81,6 +82,17 @@ def _make_causal_signal_fn(
     sym = normalize_symbol(req.symbol)
     eff_tf = (timeframe or req.timeframe).lower()
     atr = cache.atr
+
+    custom_fn = strategy.make_backtest_signal_fn(
+        bars,
+        req,
+        params,
+        cache,
+        timeframe=eff_tf,
+        htf_datasets=htf_datasets,
+    )
+    if custom_fn is not None:
+        return custom_fn
 
     if strategy.id == "bos_fvg_retest":
         p = BosFvgParams.model_validate(params)

@@ -110,6 +110,31 @@ class BacktestEngine:
         for tf in tf_groups:
             datasets[tf] = await self._load_dataset_for_tf(req, tf, req_start_dt, req_end_dt)
 
+        # MTF stratejilerin ihtiyaç duyduğu üst zaman dilimlerini (1h/15m vb.) yükle
+        htf_datasets: dict[str, list[OHLCVBar]] = {}
+        needed_htfs: set[str] = set()
+        for sid in valid_sids:
+            strat = self.registry.get(sid)
+            if strat is None:
+                continue
+            params = self.settings.get_effective_params(sid, req.strategy_params.get(sid))
+            for htf in strat.required_htf_timeframes(params):
+                htf_l = str(htf).lower()
+                if htf_l:
+                    needed_htfs.add(htf_l)
+
+        if req.source != "csv":
+            for htf_l in sorted(needed_htfs):
+                if htf_l in datasets:
+                    htf_datasets[htf_l] = datasets[htf_l][0]
+                else:
+                    try:
+                        hb, _, _, _ = await self._load_dataset_for_tf(req, htf_l, req_start_dt, req_end_dt)
+                        if hb:
+                            htf_datasets[htf_l] = hb
+                    except Exception:
+                        pass
+
         ready_tfs = [tf for tf, (b, _, _, _) in datasets.items() if len(b) >= 60]
         if not ready_tfs:
             max_len = max((len(b) for b, _, _, _ in datasets.values()), default=0)
@@ -157,6 +182,11 @@ class BacktestEngine:
                         continue
                     params = self.settings.get_effective_params(sid, req.strategy_params.get(sid))
                     rcfg = self.settings.get_effective_risk_config(sid, req.strategy_risk.get(sid))
+                    strat_htfs = {
+                        h.lower(): htf_datasets[h.lower()]
+                        for h in strat.required_htf_timeframes(params)
+                        if h.lower() in htf_datasets
+                    }
                     res_item = _simulate_single_strategy(
                         bars,
                         strat,
@@ -167,9 +197,14 @@ class BacktestEngine:
                         timeframe=tf,
                         eval_start_ts=eval_start_ts,
                         risk_config=rcfg,
+                        htf_datasets=strat_htfs or None,
                     )
                     # Canlı Kokpit ile birebir aynı tek kaynaklı overlay hattı
                     eff_tp_r = float(rcfg.tp_value or req.tp_r_multiple) if rcfg.tp_mode == "rr" else req.tp_r_multiple
+                    ov_htf_bars = {
+                        h: b_list[-min(len(b_list), 500) :]
+                        for h, b_list in strat_htfs.items()
+                    }
                     _, strat_ov = build_strategy_chart_bundle(
                         strat,
                         symbol=norm_sym,
@@ -179,6 +214,7 @@ class BacktestEngine:
                         params=params,
                         smc_cache=ov_smc_cache,
                         visible_start_time=min_chart_t,
+                        htf_bars=ov_htf_bars or None,
                     )
                     res_item["overlays"] = strat_ov
                     if first_group_ov is None:

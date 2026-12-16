@@ -141,6 +141,7 @@ def _simulate_single_strategy(
     timeframe: str | None = None,
     eval_start_ts: float | None = None,
     risk_config: StrategyRiskConfig | None = None,
+    htf_datasets: dict[str, list[OHLCVBar]] | None = None,
 ) -> dict[str, Any]:
     spec = infer_instrument_spec(req.symbol)
     n = len(bars)
@@ -150,7 +151,13 @@ def _simulate_single_strategy(
     warmup = min(80, max(45, n // 20))
 
     signal_fn, dynamic_exit_fn = _make_causal_signal_fn(
-        strategy, bars, req, params, cache, timeframe=eff_tf
+        strategy,
+        bars,
+        req,
+        params,
+        cache,
+        timeframe=eff_tf,
+        htf_datasets=htf_datasets,
     )
 
     equity = float(req.initial_balance)

@@ -9,6 +9,7 @@ from typing import Any
 from app.backend.common.clock import Clock, SystemClock
 from app.backend.common.instruments import infer_instrument_spec, normalize_symbol
 from app.backend.common.types import Direction, StrategyDecision
+from app.backend.engine.chart_overlays import filter_closed_htf_bars, load_htf_bars_for_strategies
 from app.backend.engine.smc_causal import closed_only_bars
 from app.backend.providers.router import MarketDataRouter
 from app.backend.strategies.base import StrategyContext
@@ -46,12 +47,24 @@ class MultiAssetScanner:
     ) -> tuple[dict[str, Any], list[StrategyDecision]]:
         norm = normalize_symbol(symbol)
         spec = infer_instrument_spec(norm)
-        (bars, src), tick = await asyncio.gather(
+        strats_params = [
+            (s, (strategy_params or {}).get(sid, {}))
+            for sid in strategy_ids
+            if (s := self.registry.get(sid)) is not None
+        ]
+        (bars, src), tick, raw_htf = await asyncio.gather(
             self.router.get_bars(norm, timeframe=timeframe, limit=limit, closed_only=False),
             self.router.get_realtime_tick(norm, max_age_seconds=15.0, allow_fallback_cache=True),
+            load_htf_bars_for_strategies(
+                self.router,
+                symbol=norm,
+                strategies_with_params=strats_params,
+                is_live=True,
+            ),
         )
 
         closed = closed_only_bars(bars)
+        causal_htf = filter_closed_htf_bars(raw_htf, ltf_timeframe=timeframe, eval_bars=closed)
         live_price = tick.mid if tick else (bars[-1].close if bars else 0.0)
         prev_close = closed[-2].close if len(closed) >= 2 else (closed[-1].close if closed else live_price)
         change_pct = ((live_price - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
@@ -83,6 +96,7 @@ class MultiAssetScanner:
                 tp_r_multiple=tp_r_multiple,
                 params=params,
                 smc_cache=shared_cache,
+                htf_bars=causal_htf,
             )
             dec = await asyncio.to_thread(strat.evaluate, ctx)
             decisions.append(dec)

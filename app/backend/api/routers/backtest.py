@@ -15,7 +15,10 @@ from starlette.background import BackgroundTask
 from app.backend.api.routers._shared import _ctx
 from app.backend.common.instruments import normalize_symbol
 from app.backend.common.types import BacktestRequest
-from app.backend.engine.chart_overlays import build_strategy_chart_bundle
+from app.backend.engine.chart_overlays import (
+    build_strategy_chart_bundle,
+    load_htf_bars_for_strategies,
+)
 from app.backend.engine.smc_causal import compute_smc_overlays
 from app.backend.providers.csv_provider import UPLOADS_DIR
 
@@ -279,6 +282,14 @@ async def backtest_bars_window(
                 if isinstance(req_params, dict) and strat.id in req_params:
                     strat_params = req_params[strat.id]
         eff_params = ctx.settings.get_effective_params(strat.id, strat_params)
+        htf_bars = await load_htf_bars_for_strategies(
+            ctx.router,
+            symbol=norm,
+            strategies_with_params=[(strat, eff_params)],
+            is_live=False,
+            anchor_start_epoch=int(bars[0].timestamp.timestamp()) if bars else None,
+            anchor_end_epoch=entry_time or (int(bars[-1].timestamp.timestamp()) if bars else None),
+        )
         _, overlays = await asyncio.to_thread(
             build_strategy_chart_bundle,
             strat,
@@ -289,6 +300,7 @@ async def backtest_bars_window(
             params=eff_params,
             cutoff_time=(entry_time - 1) if entry_time else None,
             visible_start_time=min_t,
+            htf_bars=htf_bars or None,
         )
     else:
         bundle = await asyncio.to_thread(compute_smc_overlays, bars, 5)

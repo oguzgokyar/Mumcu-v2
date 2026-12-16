@@ -27,6 +27,7 @@ from app.backend.engine.chart_overlays import (
     TF_SECONDS,
     build_strategy_chart_bundle,
     load_cockpit_window_bars,
+    load_htf_bars_for_strategies,
 )
 
 if TYPE_CHECKING:
@@ -581,6 +582,14 @@ async def build_backtest_trade_dossier(
     entry_decision = None
     entry_overlays: dict[str, Any] = {}
     if strat is not None and bars_padded:
+        htf_bars = await load_htf_bars_for_strategies(
+            engine.router,
+            symbol=sym,
+            strategies_with_params=[(strat, params)],
+            is_live=False,
+            anchor_start_epoch=entry_t,
+            anchor_end_epoch=entry_t,
+        )
         entry_decision, entry_overlays = await asyncio.to_thread(
             build_strategy_chart_bundle,
             strat,
@@ -592,6 +601,7 @@ async def build_backtest_trade_dossier(
             params=params,
             cutoff_time=entry_t - 1,
             visible_start_time=win_start_t,
+            htf_bars=htf_bars or None,
         )
 
     spec = infer_instrument_spec(sym)
@@ -769,6 +779,14 @@ async def build_signal_item_dossier(
         entry_decision = None
         entry_overlays: dict[str, Any] = {}
         if strat is not None and bars_padded:
+            htf_bars = await load_htf_bars_for_strategies(
+                ctx.router,
+                symbol=norm,
+                strategies_with_params=[(strat, params)],
+                is_live=is_live,
+                anchor_start_epoch=entry_ep,
+                anchor_end_epoch=entry_ep,
+            )
             entry_decision, entry_overlays = await asyncio.to_thread(
                 build_strategy_chart_bundle,
                 strat,
@@ -780,6 +798,7 @@ async def build_signal_item_dossier(
                 params=params,
                 cutoff_time=causal_cutoff,
                 visible_start_time=vis_start,
+                htf_bars=htf_bars or None,
             )
 
         mfe_r, mae_r, hold_bars = compute_bar_mfe_mae(
@@ -933,6 +952,14 @@ async def build_signal_item_dossier(
     entry_decision = None
     entry_overlays: dict[str, Any] = {}
     if strat is not None and bars_padded:
+        htf_bars = await load_htf_bars_for_strategies(
+            ctx.router,
+            symbol=norm,
+            strategies_with_params=[(strat, params)],
+            is_live=is_live,
+            anchor_start_epoch=created_ep,
+            anchor_end_epoch=created_ep,
+        )
         entry_decision, entry_overlays = await asyncio.to_thread(
             build_strategy_chart_bundle,
             strat,
@@ -944,6 +971,7 @@ async def build_signal_item_dossier(
             params=params,
             cutoff_time=causal_cutoff,
             visible_start_time=vis_start,
+            htf_bars=htf_bars or None,
         )
 
     # Sinyal sonrası fiyatın ilerleyişi (aktifse bugüne, geçmişse sinyal sonrası pencere boyunca)

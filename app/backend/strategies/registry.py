@@ -442,12 +442,20 @@ class StrategyRegistry:
         except SyntaxError as exc:
             raise ValueError(f"Python sözdizimi hatası (satır {exc.lineno}): {exc.msg}") from exc
 
-        # 2. Geçici modül alanı içinde yükle
-        tmp_mod = types.ModuleType("_smc_strategy_dryrun")
+        # 2. Geçici modül alanı içinde yükle (Python 3.13 dataclass/pydantic sys.modules araması için geçici kaydet)
+        tmp_mod_name = "_smc_strategy_dryrun"
+        tmp_mod = types.ModuleType(tmp_mod_name)
+        prev_mod = sys.modules.get(tmp_mod_name)
+        sys.modules[tmp_mod_name] = tmp_mod
         try:
             exec(compile(code, "<custom_strategy>", "exec"), tmp_mod.__dict__)
         except Exception as exc:
             raise ValueError(f"Strateji kodu çalıştırılırken hata: {type(exc).__name__}: {exc}") from exc
+        finally:
+            if prev_mod is None:
+                sys.modules.pop(tmp_mod_name, None)
+            else:
+                sys.modules[tmp_mod_name] = prev_mod
 
         # 3. BaseStrategy alt sınıfını bul
         found_cls: type[BaseStrategy] | None = None

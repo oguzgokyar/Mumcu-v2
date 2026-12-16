@@ -65,6 +65,143 @@ def _trim_markers(
     return [mk for mk in markers if int(mk.get("time", 0)) >= min_time]
 
 
+def filter_closed_htf_bars(
+    htf_bars: dict[str, list[OHLCVBar]] | None,
+    *,
+    ltf_timeframe: str,
+    eval_bars: list[OHLCVBar],
+) -> dict[str, list[OHLCVBar]]:
+    """
+    Sıfır look-ahead HTF hizalama filtresi:
+    Bir HTF mumunun kapanış zamanı (`open_ts + htf_sec`) en son kapanmış LTF
+    mumunun kapanış zamanından (`last_ltf_open + ltf_sec`) büyükse o HTF mumu
+    henüz kapanmamış sayılır ve dışlanır.
+    """
+    if not htf_bars or not eval_bars:
+        return {}
+    ltf_sec = TF_SECONDS.get(ltf_timeframe.lower(), 300)
+    eval_close_ep = int(eval_bars[-1].timestamp.timestamp()) + ltf_sec
+    filtered: dict[str, list[OHLCVBar]] = {}
+    for htf_tf, seq in htf_bars.items():
+        htf_l = str(htf_tf).lower()
+        htf_sec = TF_SECONDS.get(htf_l, 3600)
+        closed_seq = [
+            b
+            for b in closed_only_bars(seq)
+            if int(b.timestamp.timestamp()) + htf_sec <= eval_close_ep
+        ]
+        if closed_seq:
+            filtered[htf_l] = closed_seq
+    return filtered
+
+
+async def load_htf_bars_for_strategies(
+    router: "MarketDataRouter",
+    *,
+    symbol: str,
+    strategies_with_params: list[tuple[BaseStrategy, dict[str, Any]]],
+    is_live: bool = True,
+    anchor_start_epoch: int | None = None,
+    anchor_end_epoch: int | None = None,
+    min_bars: int = 240,
+) -> dict[str, list[OHLCVBar]]:
+    """
+    Aktif veya seçili MTF stratejilerin istediği üst zaman dilimi mumlarını
+    (`required_htf_timeframes`) paralel olarak yükler.
+    """
+    needed: set[str] = set()
+    for strat, s_params in strategies_with_params:
+        for htf in strat.required_htf_timeframes(s_params):
+            htf_l = str(htf).lower()
+            if htf_l in TF_SECONDS:
+                needed.add(htf_l)
+
+    if not needed:
+        return {}
+
+    async def _fetch_one(htf_l: str) -> tuple[str, list[OHLCVBar]]:
+        htf_sec = TF_SECONDS[htf_l]
+        if is_live:
+            bars, _ = await router.get_bars(
+                symbol,
+                timeframe=htf_l,
+                limit=max(min_bars, 280),
+                closed_only=True,
+                cache_ttl_seconds=10.0,
+            )
+            if len(bars) < min_bars and router.archive.get_status(symbol)["ready"]:
+                try:
+                    arch_bars, _ = await router.archive.load_bars(
+                        symbol,
+                        timeframe=htf_l,
+                        years=1,
+                        auto_sync=False,
+                        stitch_live=False,
+                    )
+                    if arch_bars:
+                        first_live_ts = bars[0].timestamp if bars else None
+                        prefix = [
+                            b
+                            for b in arch_bars
+                            if first_live_ts is None or b.timestamp < first_live_ts
+                        ]
+                        bars = _merge_sorted_bars([prefix, bars])[-320:]
+                except Exception:
+                    pass
+            return htf_l, closed_only_bars(bars)
+
+        now_dt = datetime.now(timezone.utc)
+        end_ep = anchor_end_epoch or int(now_dt.timestamp())
+        start_ep = anchor_start_epoch or end_ep
+        q_start = datetime.fromtimestamp(start_ep, tz=timezone.utc) - timedelta(seconds=htf_sec * 260) - timedelta(days=10)
+        q_end = min(
+            now_dt,
+            datetime.fromtimestamp(end_ep, tz=timezone.utc) + timedelta(seconds=htf_sec * 16),
+        )
+        arch_bars: list[OHLCVBar] = []
+        if router.archive.get_status(symbol)["ready"]:
+            try:
+                arch_bars, _ = await router.archive.load_bars(
+                    symbol=symbol,
+                    timeframe=htf_l,
+                    start_date=q_start,
+                    end_date=q_end,
+                    auto_sync=False,
+                    stitch_live=True,
+                    session_align="ny_close",
+                )
+            except Exception:
+                arch_bars = []
+        live_bars: list[OHLCVBar] = []
+        if not arch_bars or (q_end >= now_dt - timedelta(days=3)):
+            try:
+                recent, _ = await router.get_bars(
+                    symbol,
+                    timeframe=htf_l,
+                    limit=320,
+                    closed_only=True,
+                    cache_ttl_seconds=12.0,
+                )
+                q_s_ep = int(q_start.timestamp())
+                q_e_ep = int(q_end.timestamp())
+                live_bars = [
+                    b for b in recent if q_s_ep <= int(b.timestamp.timestamp()) <= q_e_ep
+                ] or (list(recent) if not arch_bars else [])
+            except Exception:
+                live_bars = []
+        return htf_l, closed_only_bars(_merge_sorted_bars([arch_bars, live_bars]))
+
+    results = await asyncio.gather(*(_fetch_one(h) for h in sorted(needed)), return_exceptions=True)
+    out: dict[str, list[OHLCVBar]] = {}
+    for res in results:
+        if isinstance(res, Exception):
+            continue
+        htf_k, b_list = res
+        if b_list:
+            out[htf_k] = b_list
+    return out
+
+
 def build_strategy_chart_bundle(
     strategy: BaseStrategy | None,
     *,
@@ -77,6 +214,7 @@ def build_strategy_chart_bundle(
     smc_cache: dict[tuple[int, bool], dict[str, Any]] | None = None,
     cutoff_time: int | None = None,
     visible_start_time: int | None = None,
+    htf_bars: dict[str, list[OHLCVBar]] | None = None,
 ) -> tuple[StrategyDecision | None, dict[str, Any]]:
     """
     Seçili strateji için karar + grafik overlay paketini tek kaynaktan üretir.
@@ -110,6 +248,7 @@ def build_strategy_chart_bundle(
         eval_live = float(live_price) if (live_price is not None and live_price > 0) else float(closed[-1].close)
         eval_cache = smc_cache if smc_cache is not None else {}
 
+    causal_htf = filter_closed_htf_bars(htf_bars, ltf_timeframe=timeframe, eval_bars=eval_bars)
     eval_ctx = StrategyContext(
         symbol=symbol,
         timeframe=timeframe,
@@ -118,12 +257,14 @@ def build_strategy_chart_bundle(
         tp_r_multiple=tp_r_multiple,
         params=eff_params,
         smc_cache=eval_cache,
+        htf_bars=causal_htf,
     )
     decision = strategy.evaluate(eval_ctx)
     overlays = strategy.build_overlays(eval_ctx, decision)
 
     # 2. Geçmiş işlem penceresinde sürekli indikatör çizgilerini (200MA/5MA/HTF) tüm pencereye uzat
     if cutoff_time is not None and len(closed) > len(eval_bars):
+        full_htf = filter_closed_htf_bars(htf_bars, ltf_timeframe=timeframe, eval_bars=closed)
         full_ctx = StrategyContext(
             symbol=symbol,
             timeframe=timeframe,
@@ -132,6 +273,7 @@ def build_strategy_chart_bundle(
             tp_r_multiple=tp_r_multiple,
             params=eff_params,
             smc_cache={},
+            htf_bars=full_htf,
         )
         full_dec = strategy.evaluate(full_ctx)
         full_ov = strategy.build_overlays(full_ctx, full_dec)
@@ -168,6 +310,7 @@ def _evaluate_all_strategies_sync(
     saved_params: dict[str, dict[str, Any]],
     cutoff_time: int | None = None,
     visible_start_time: int | None = None,
+    htf_bars: dict[str, list[OHLCVBar]] | None = None,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], dict[str, Any]]:
     """
     Seçili strateji için tam `build_strategy_chart_bundle` overlay + karar paketini,
@@ -200,6 +343,7 @@ def _evaluate_all_strategies_sync(
         )
 
     shared_cache: dict[tuple[int, bool], dict[str, Any]] = {}
+    causal_htf = filter_closed_htf_bars(htf_bars, ltf_timeframe=timeframe, eval_bars=eval_bars)
 
     for sid in eval_ids:
         strat = registry.get(sid)
@@ -218,6 +362,7 @@ def _evaluate_all_strategies_sync(
                 smc_cache=shared_cache if cutoff_time is None else None,
                 cutoff_time=cutoff_time,
                 visible_start_time=visible_start_time,
+                htf_bars=htf_bars,
             )
             if dec is None:
                 continue
@@ -230,6 +375,7 @@ def _evaluate_all_strategies_sync(
                 tp_r_multiple=tp_r_multiple,
                 params=s_params,
                 smc_cache=shared_cache,
+                htf_bars=causal_htf,
             )
             dec = strat.evaluate(s_ctx)
 
@@ -254,6 +400,9 @@ async def build_cockpit_multi_decisions(
     tp_r_multiple: float = 2.0,
     cutoff_time: int | None = None,
     visible_start_time: int | None = None,
+    router: "MarketDataRouter | None" = None,
+    is_live: bool = True,
+    htf_bars: dict[str, list[OHLCVBar]] | None = None,
 ) -> tuple[str | None, dict[str, Any] | None, list[dict[str, Any]], dict[str, Any]]:
     """
     Canlı Kokpit (/market/live-view) ve Sinyaller Sayfası (/signals/cockpit) ortak çoklu-strateji üreticisi.
@@ -269,6 +418,24 @@ async def build_cockpit_multi_decisions(
         eval_ids.append(strat_id)
     saved_params = settings.get_all_effective_params()
 
+    eff_htf_bars = dict(htf_bars or {})
+    if router is not None and not eff_htf_bars:
+        strats_params = [
+            (s, saved_params.get(s.id, {}))
+            for sid in eval_ids
+            if (s := registry.get(sid)) is not None
+        ]
+        anchor_start = int(bars[0].timestamp.timestamp()) if bars else None
+        anchor_end = cutoff_time or (int(bars[-1].timestamp.timestamp()) if bars else None)
+        eff_htf_bars = await load_htf_bars_for_strategies(
+            router,
+            symbol=symbol,
+            strategies_with_params=strats_params,
+            is_live=is_live,
+            anchor_start_epoch=anchor_start,
+            anchor_end_epoch=anchor_end,
+        )
+
     decision_payload, all_decisions, overlays = await asyncio.to_thread(
         _evaluate_all_strategies_sync,
         registry,
@@ -282,6 +449,7 @@ async def build_cockpit_multi_decisions(
         saved_params=saved_params,
         cutoff_time=cutoff_time,
         visible_start_time=visible_start_time,
+        htf_bars=eff_htf_bars or None,
     )
     return strat_id, decision_payload, all_decisions, overlays
 
