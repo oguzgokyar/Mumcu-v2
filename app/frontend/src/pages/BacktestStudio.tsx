@@ -2,26 +2,15 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
   Check,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Copy,
-  Database,
-  Download,
   Link2,
-  Play,
-  Plus,
-  RotateCcw,
-  Save,
   Search,
   Tag,
-  Upload,
-  X,
 } from 'lucide-react';
 import { AiDossierActions } from '../components/AiDossierActions';
 import { AiDossierModal } from '../components/AiDossierModal';
-import { DynamicParamsForm } from '../components/DynamicParamsForm';
-import { EquityChart } from '../components/EquityChart';
 import { StrategyChartPanel } from '../components/StrategyChartPanel';
 import { api } from '../services/api';
 import type {
@@ -43,22 +32,20 @@ import {
   buildBacktestTradeUrl,
   copyShareUrl,
 } from '../utils/router';
-import {
-  formatDateTimeInTz,
-  formatTimeInTz,
-  getTimezoneShortLabel,
-  type ChartTimezoneId,
-} from '../utils/timezone';
+import type { ChartTimezoneId } from '../utils/timezone';
 
 import {
   DEFAULT_RISK_CFG,
-  DURATION_PRESETS,
   QUICK_TAG_PRESETS,
   SINYALCI_FIVE,
   TAG_COLOR_STYLES,
-  TIMEFRAME_CHOICES,
   inferDigits,
 } from './backtest/backtestHelpers';
+import { BacktestConfigSidebar } from './backtest/BacktestConfigSidebar';
+import {
+  BacktestHistoryDropdown,
+  type BacktestHistoryItem,
+} from './backtest/BacktestHistoryDropdown';
 import { BacktestSummaryTables } from './backtest/BacktestSummaryTables';
 import { BacktestTradesTable } from './backtest/BacktestTradesTable';
 
@@ -91,7 +78,6 @@ export const BacktestStudio: React.FC<Props> = ({
   deepTag,
   deepOpenDossier,
   onRouteSync,
-  onStrategiesUpdated,
 }) => {
   const [selectedSymbols, setSelectedSymbols] = useState<string[]>(['XAUUSD']);
   const [timeframeMode, setTimeframeMode] = useState<'strategy_default' | 'fixed'>('strategy_default');
@@ -110,11 +96,8 @@ export const BacktestStudio: React.FC<Props> = ({
     strategies.map((s) => s.id)
   );
   const [paramMap, setParamMap] = useState<Record<string, Record<string, unknown>>>({});
-  const [defaultTfMap, setDefaultTfMap] = useState<Record<string, string>>({});
   const [riskMap, setRiskMap] = useState<Record<string, StrategyRiskConfig>>({});
   const [activeParamTab, setActiveParamTab] = useState<string>(strategies[0]?.id || '');
-  const [savingDefaults, setSavingDefaults] = useState(false);
-  const [defaultsMessage, setDefaultsMessage] = useState<string | null>(null);
 
   const [archiveStatuses, setArchiveStatuses] = useState<Record<string, HistoricalArchiveStatus>>({});
   const [syncingArchive, setSyncingArchive] = useState(false);
@@ -151,9 +134,9 @@ export const BacktestStudio: React.FC<Props> = ({
   const [loadingDossierUid, setLoadingDossierUid] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
-  const [history, setHistory] = useState<
-    Array<{ id: string; created_at: string; symbol: string; timeframe: string; source: string; strategies: string[] }>
-  >([]);
+  const [history, setHistory] = useState<BacktestHistoryItem[]>([]);
+  const [loadingHistoryId, setLoadingHistoryId] = useState<string | null>(null);
+  const [refreshingHistory, setRefreshingHistory] = useState(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -186,15 +169,12 @@ export const BacktestStudio: React.FC<Props> = ({
       );
     }
     const nextParams: Record<string, Record<string, unknown>> = {};
-    const nextTfs: Record<string, string> = {};
     const nextRisks: Record<string, StrategyRiskConfig> = {};
     for (const s of strategies) {
       nextParams[s.id] = { ...s.defaults, ...s.current_params };
-      nextTfs[s.id] = (s.default_timeframe || s.recommended_timeframe || '1h').toLowerCase();
       nextRisks[s.id] = s.risk_config ? { ...DEFAULT_RISK_CFG, ...s.risk_config } : { ...DEFAULT_RISK_CFG };
     }
     setParamMap(nextParams);
-    setDefaultTfMap(nextTfs);
     setRiskMap(nextRisks);
   }, [strategies]);
 
@@ -276,67 +256,10 @@ export const BacktestStudio: React.FC<Props> = ({
     }
   };
 
-  const handleSaveStrategyDefaults = async (
-    stratId: string,
-    overrideParams?: Record<string, unknown>,
-    overrideTf?: string,
-    overrideRisk?: StrategyRiskConfig
-  ) => {
-    setSavingDefaults(true);
-    setDefaultsMessage(null);
-    setError(null);
-    try {
-      const meta = strategies.find((s) => s.id === stratId);
-      const nextParams = overrideParams ?? paramMap[stratId] ?? meta?.defaults ?? {};
-      const nextTf = overrideTf ?? defaultTfMap[stratId] ?? meta?.default_timeframe ?? meta?.recommended_timeframe ?? '1h';
-      const nextRisk = overrideRisk ?? riskMap[stratId] ?? meta?.risk_config ?? { ...DEFAULT_RISK_CFG };
-      await api.updateStrategySettings(stratId, {
-        default_timeframe: nextTf,
-        params: nextParams,
-        risk_config: nextRisk,
-      });
-      await onStrategiesUpdated?.();
-      setDefaultsMessage(`${meta?.name || stratId} varsayılanları kaydedildi (${nextTf.toUpperCase()})`);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setSavingDefaults(false);
-    }
-  };
-
-  const handleResetStrategyDefaults = async (stratId: string) => {
-    setSavingDefaults(true);
-    setDefaultsMessage(null);
-    setError(null);
-    try {
-      const res = await api.resetStrategyDefaults(stratId);
-      const updated = res.strategy;
-      setParamMap((prev) => ({ ...prev, [stratId]: { ...updated.defaults, ...updated.current_params } }));
-      setDefaultTfMap((prev) => ({
-        ...prev,
-        [stratId]: (updated.default_timeframe || updated.recommended_timeframe || '1h').toLowerCase(),
-      }));
-      setRiskMap((prev) => ({
-        ...prev,
-        [stratId]: updated.risk_config ? { ...DEFAULT_RISK_CFG, ...updated.risk_config } : { ...DEFAULT_RISK_CFG },
-      }));
-      await onStrategiesUpdated?.();
-      setDefaultsMessage(`${updated.name} fabrika varsayılanlarına sıfırlandı`);
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setSavingDefaults(false);
-    }
-  };
-
   const handleRevertLocalDefaults = (stratMeta: StrategyMeta) => {
     setParamMap((prev) => ({
       ...prev,
       [stratMeta.id]: { ...stratMeta.defaults, ...stratMeta.current_params },
-    }));
-    setDefaultTfMap((prev) => ({
-      ...prev,
-      [stratMeta.id]: (stratMeta.default_timeframe || stratMeta.recommended_timeframe || '1h').toLowerCase(),
     }));
     setRiskMap((prev) => ({
       ...prev,
@@ -344,7 +267,7 @@ export const BacktestStudio: React.FC<Props> = ({
         ? { ...DEFAULT_RISK_CFG, ...stratMeta.risk_config }
         : { ...DEFAULT_RISK_CFG },
     }));
-    setDefaultsMessage('Kayıtlı varsayılanlara geri dönüldü');
+    showToast(`${stratMeta.name.split(' ')[0]} kayıtlı varsayılanlara döndürüldü`);
   };
 
   const loadTradeChartWindow = useCallback(
@@ -451,6 +374,32 @@ export const BacktestStudio: React.FC<Props> = ({
     },
     [loadTradeChartWindow, onRouteSync]
   );
+
+  const handleLoadHistoryRun = useCallback(async (runId: string) => {
+    setLoadingHistoryId(runId);
+    setError(null);
+    try {
+      const loaded = await api.getBacktestRun(runId);
+      setResult(loaded);
+      setActiveSymbolFilter('ALL');
+      applyStrategyChart(loaded, loaded.results[0], 'ALL');
+      showToast(`Geçmiş backtest yüklendi: ${loaded.symbol} (${runId})`);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setLoadingHistoryId(null);
+    }
+  }, [applyStrategyChart, showToast]);
+
+  const handleRefreshHistory = useCallback(async () => {
+    setRefreshingHistory(true);
+    try {
+      const hist = await api.listBacktestRuns();
+      setHistory(hist.runs);
+    } finally {
+      setRefreshingHistory(false);
+    }
+  }, []);
 
   // Paylaşılan özel linkten (/backtest/runs/:runId/:strategyId/trades/:tradeId veya /backtest/trade/:uid) otomatik yükleme
   const lastDeepKeyRef = React.useRef<string>('');
@@ -805,18 +754,30 @@ export const BacktestStudio: React.FC<Props> = ({
     if (!activeStratMeta) return false;
     const savedParams = { ...activeStratMeta.defaults, ...activeStratMeta.current_params };
     const localParams = paramMap[activeStratMeta.id] || savedParams;
-    const savedTf = (activeStratMeta.default_timeframe || activeStratMeta.recommended_timeframe || '1h').toLowerCase();
-    const localTf = (defaultTfMap[activeStratMeta.id] || savedTf).toLowerCase();
     const savedRisk = activeStratMeta.risk_config
       ? { ...DEFAULT_RISK_CFG, ...activeStratMeta.risk_config }
       : { ...DEFAULT_RISK_CFG };
     const localRisk = riskMap[activeStratMeta.id] || savedRisk;
     return (
-      localTf !== savedTf ||
       JSON.stringify(localParams) !== JSON.stringify(savedParams) ||
       JSON.stringify(localRisk) !== JSON.stringify(savedRisk)
     );
-  }, [activeStratMeta, paramMap, defaultTfMap, riskMap]);
+  }, [activeStratMeta, paramMap, riskMap]);
+
+  const anyStratDirtyCount = useMemo(() => {
+    return strategies.filter((s) => {
+      const savedParams = { ...s.defaults, ...s.current_params };
+      const localParams = paramMap[s.id] || savedParams;
+      const savedRisk = s.risk_config
+        ? { ...DEFAULT_RISK_CFG, ...s.risk_config }
+        : { ...DEFAULT_RISK_CFG };
+      const localRisk = riskMap[s.id] || savedRisk;
+      return (
+        JSON.stringify(localParams) !== JSON.stringify(savedParams) ||
+        JSON.stringify(localRisk) !== JSON.stringify(savedRisk)
+      );
+    }).length;
+  }, [strategies, paramMap, riskMap]);
 
   const readySelectedCount = selectedSymbols.filter((s) => archiveStatuses[s]?.ready).length;
   const primaryArchiveStatus = archiveStatuses[primarySelectedSymbol] || null;
@@ -876,685 +837,82 @@ export const BacktestStudio: React.FC<Props> = ({
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-      {/* Sol: Backtest Yapılandırma Paneli */}
+      {/* Sol: Akordeon Backtest Yapılandırma Paneli */}
       <div className="lg:col-span-4 xl:col-span-3 flex flex-col gap-3">
-        <div className="rounded-xl border border-slate-800/80 bg-[#0d1320] p-4 space-y-3">
-          <div className="flex items-center gap-2 text-xs font-semibold text-white">
-            <BarChart3 className="h-4 w-4 text-blue-400" />
-            4 Yıllık Backtest Stüdyosu
-          </div>
-
-          <div className="space-y-2">
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="text-[11px] text-slate-400">
-                  Pariteler ({selectedSymbols.length} seçili)
-                </label>
-                {source !== 'csv' && (
-                  <div className="flex items-center gap-1 text-[10px]">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedSymbols([...SINYALCI_FIVE])}
-                      className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-cyan-300 hover:border-cyan-500"
-                      title="XAUUSD, EURUSD, GBPUSD, USDJPY, NAS100"
-                    >
-                      5&apos;li
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedSymbols([...symbolOptions])}
-                      className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-300 hover:border-blue-500"
-                    >
-                      Tümü
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedSymbols([primarySelectedSymbol])}
-                      className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-400 hover:text-white"
-                    >
-                      Tekil
-                    </button>
-                  </div>
-                )}
-              </div>
-              <div className="flex flex-wrap gap-1.5 rounded-lg border border-slate-800 bg-[#070b12] p-2 max-h-32 overflow-y-auto">
-                {symbolOptions.map((s) => {
-                  const active = selectedSymbols.includes(s);
-                  const ready = Boolean(archiveStatuses[s]?.ready);
-                  return (
-                    <button
-                      key={s}
-                      type="button"
-                      onClick={() => toggleSymbol(s)}
-                      className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition ${
-                        active
-                          ? 'border-blue-500/70 bg-blue-600/25 text-white'
-                          : 'border-slate-800 bg-[#0d1320] text-slate-400 hover:text-slate-200'
-                      }`}
-                    >
-                      <span
-                        className={`h-1.5 w-1.5 rounded-full ${
-                          ready ? 'bg-emerald-400' : 'bg-amber-400'
-                        }`}
-                        title={ready ? '4Y arşiv hazır' : 'Arşiv eksik'}
-                      />
-                      {s}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div>
-              <div className="text-[11px] text-slate-400 mb-1">Zaman Dilimi Modu</div>
-              <div className="grid grid-cols-2 gap-1">
-                <button
-                  type="button"
-                  onClick={() => setTimeframeMode('strategy_default')}
-                  className={`rounded-md border py-1 text-[11px] font-medium transition ${
-                    timeframeMode === 'strategy_default'
-                      ? 'border-blue-500/60 bg-blue-600 text-white'
-                      : 'border-slate-800 bg-[#070b12] text-slate-400 hover:text-white'
-                  }`}
-                  title="Her strateji Stratejiler sayfasındaki kendi varsayılan saatinde simüle edilir"
-                >
-                  Strateji Varsayılanı
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setTimeframeMode('fixed')}
-                  className={`rounded-md border py-1 text-[11px] font-medium transition ${
-                    timeframeMode === 'fixed'
-                      ? 'border-blue-500/60 bg-blue-600 text-white'
-                      : 'border-slate-800 bg-[#070b12] text-slate-400 hover:text-white'
-                  }`}
-                  title="Tüm seçili stratejileri tek bir sabit zaman diliminde kıyasla"
-                >
-                  Sabit Periyot
-                </button>
-              </div>
-              {timeframeMode === 'fixed' ? (
-                <select
-                  value={timeframe}
-                  onChange={(e) => setTimeframe(e.target.value)}
-                  className="mt-1.5 w-full rounded-lg border border-slate-800 bg-[#070b12] px-2.5 py-1.5 text-xs text-white"
-                >
-                  {['15m', '30m', '1h', '4h', '1d'].map((tf) => (
-                    <option key={tf} value={tf}>
-                      {tf.toUpperCase()}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <div className="mt-1.5 rounded-md border border-blue-500/25 bg-blue-500/5 px-2.5 py-1.5 text-[10px] text-blue-200/90">
-                  Her strateji kendi varsayılan saatinde koşar:{' '}
-                  <span className="font-num font-semibold text-blue-300">
-                    {Array.from(
-                      new Set(
-                        strategies
-                          .filter((s) => selectedStrategies.includes(s.id))
-                          .map((s) => (s.default_timeframe || s.recommended_timeframe || '1h').toUpperCase())
-                      )
-                    ).join(' · ') || '—'}
-                  </span>
-                </div>
-              )}
-            </div>
-          </div>
-
-          <div>
-            <label className="text-[11px] text-slate-400">Veri Kaynağı</label>
-            <select
-              value={source}
-              onChange={(e) => {
-                const next = e.target.value as 'archive' | 'auto' | 'biquote' | 'yahoo' | 'csv';
-                setSource(next);
-                if (next === 'csv') {
-                  setSelectedSymbols(
-                    csvName.toUpperCase().includes('EURUSD') ? ['EURUSD'] : [primarySelectedSymbol]
-                  );
-                }
-              }}
-              className="mt-1 w-full rounded-lg border border-slate-800 bg-[#070b12] px-2.5 py-1.5 text-xs text-white"
-            >
-              <option value="archive">Tarihsel Arşiv (4 Yıl · HistData + Biquote)</option>
-              <option value="auto">Canlı Geçmiş (Hızlı)</option>
-              <option value="csv">Yerel CSV Dosyası</option>
-            </select>
-          </div>
-
-          {/* 4 Yıllık Arşiv Durum Kartı & Süre Çipleri */}
-          {source === 'archive' && (
-            <div className="space-y-2.5">
-              <div>
-                <div className="text-[11px] text-slate-400 mb-1">Test Dönemi</div>
-                <div className="grid grid-cols-5 gap-1">
-                  {DURATION_PRESETS.map((p) => (
-                    <button
-                      key={p.label}
-                      type="button"
-                      onClick={() => setYears(p.years)}
-                      className={`rounded-md border py-1 text-[11px] font-medium transition ${
-                        years === p.years
-                          ? 'border-blue-500/60 bg-blue-600 text-white'
-                          : 'border-slate-800 bg-[#070b12] text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div>
-                <div className="text-[11px] text-slate-400 mb-1">4H / 1D Mum Hizalama</div>
-                <div className="grid grid-cols-2 gap-1">
-                  <button
-                    type="button"
-                    onClick={() => setCandleAlign('ny_close')}
-                    className={`rounded-md border py-1 text-[11px] font-medium transition ${
-                      candleAlign === 'ny_close'
-                        ? 'border-blue-500/60 bg-blue-600 text-white'
-                        : 'border-slate-800 bg-[#070b12] text-slate-400 hover:text-white'
-                    }`}
-                    title="TradingView Forex/Altın standardı (17:00 NY gün kapanışı, Pazar cüce mumu yok)"
-                  >
-                    NY Close (TV)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCandleAlign('utc')}
-                    className={`rounded-md border py-1 text-[11px] font-medium transition ${
-                      candleAlign === 'utc'
-                        ? 'border-blue-500/60 bg-blue-600 text-white'
-                        : 'border-slate-800 bg-[#070b12] text-slate-400 hover:text-white'
-                    }`}
-                    title="00:00 UTC gece yarısı hizalı mumlar"
-                  >
-                    UTC 00:00
-                  </button>
-                </div>
-              </div>
-
-              <div className="rounded-lg border border-slate-800 bg-[#090e18] p-2.5 space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-200">
-                    <Database className="h-3.5 w-3.5 text-cyan-400" />
-                    {selectedSymbols.length === 1
-                      ? `${primarySelectedSymbol} Arşivi`
-                      : `Seçili Arşivler (${selectedSymbols.length})`}
-                  </span>
-                  {selectedSymbols.length === 1 ? (
-                    primaryArchiveStatus?.ready ? (
-                      <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-400">
-                        <CheckCircle2 className="h-3 w-3" />
-                        {primaryArchiveStatus.coverage_years} Yıl Hazır
-                      </span>
-                    ) : (
-                      <span className="text-[10px] text-amber-400">İndirilmedi</span>
-                    )
-                  ) : (
-                    <span
-                      className={`text-[10px] font-semibold ${
-                        readySelectedCount === selectedSymbols.length
-                          ? 'text-emerald-400'
-                          : 'text-amber-400'
-                      }`}
-                    >
-                      {readySelectedCount}/{selectedSymbols.length} Hazır
-                    </span>
-                  )}
-                </div>
-
-                {selectedSymbols.length === 1 && primaryArchiveStatus?.ready && (
-                  <div className="font-num text-[10px] text-slate-400">
-                    {primaryArchiveStatus.start_date?.slice(0, 10)} →{' '}
-                    {primaryArchiveStatus.end_date?.slice(0, 10)} ·{' '}
-                    {(primaryArchiveStatus.bars_m1 / 1000).toFixed(0)}K kayıt ({primaryArchiveStatus.size_mb} MB)
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => handleSyncArchive(false)}
-                  disabled={syncingArchive}
-                  className="w-full inline-flex items-center justify-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 py-1 text-[11px] text-slate-200 hover:border-cyan-500 disabled:opacity-50"
-                >
-                  <Download className={`h-3 w-3 ${syncingArchive ? 'animate-bounce' : ''}`} />
-                  {syncingArchive
-                    ? 'Seçili Arşivler İndiriliyor...'
-                    : readySelectedCount === selectedSymbols.length
-                      ? 'Seçili Eksik Ayları Güncelle'
-                      : `Eksik Arşivleri İndir (${selectedSymbols.length - readySelectedCount} parite)`}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {source === 'csv' && (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <label className="text-[11px] text-slate-400">CSV Dosyası</label>
-                <label className="inline-flex items-center gap-1 text-[11px] text-blue-400 hover:text-blue-300 cursor-pointer">
-                  <Upload className="h-3 w-3" />
-                  Yükle
-                  <input type="file" accept=".csv" onChange={handleUploadCsv} className="hidden" />
-                </label>
-              </div>
-              <select
-                value={csvName}
-                onChange={(e) => setCsvName(e.target.value)}
-                className="w-full rounded-lg border border-slate-800 bg-[#070b12] px-2.5 py-1.5 text-xs text-white"
-              >
-                {csvFiles.map((f) => (
-                  <option key={f.name} value={f.name}>
-                    {f.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          {source !== 'archive' && (
-            <div>
-              <label className="text-[11px] text-slate-400">Mum Sayısı</label>
-              <input
-                type="number"
-                min={120}
-                max={10000}
-                step={100}
-                value={limit}
-                onChange={(e) => setLimit(parseInt(e.target.value, 10) || 500)}
-                className="font-num mt-1 w-full rounded-lg border border-slate-800 bg-[#070b12] px-2.5 py-1.5 text-xs text-white"
-              />
-            </div>
-          )}
-
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label className="text-[10px] text-slate-400">Kasa ($)</label>
-              <input
-                type="number"
-                value={initialBalance}
-                onChange={(e) => setInitialBalance(parseFloat(e.target.value) || 50000)}
-                className="font-num mt-1 w-full rounded-lg border border-slate-800 bg-[#070b12] px-2 py-1.5 text-xs text-white"
-              />
-            </div>
-            <div>
-              <label className="text-[10px] text-slate-400">Risk (%)</label>
-              <input
-                type="number"
-                step={0.1}
-                value={riskPct}
-                onChange={(e) => setRiskPct(parseFloat(e.target.value) || 1)}
-                className="font-num mt-1 w-full rounded-lg border border-slate-800 bg-[#070b12] px-2 py-1.5 text-xs text-white"
-              />
-            </div>
-            <div>
-              <label className="text-[10px] text-slate-400">Hedef R:R</label>
-              <input
-                type="number"
-                step={0.25}
-                value={tpR}
-                onChange={(e) => setTpR(parseFloat(e.target.value) || 2)}
-                className="font-num mt-1 w-full rounded-lg border border-slate-800 bg-[#070b12] px-2 py-1.5 text-xs text-white"
-              />
-            </div>
-            <div>
-              <label className="text-[10px] text-slate-400" title="Gerçek ECN ~0.35 bps (~7$/lot), 0 = komisyonsuz">
-                Komisyon (bps)
-              </label>
-              <input
-                type="number"
-                step={0.05}
-                min={0}
-                max={20}
-                value={commissionBps}
-                onChange={(e) => {
-                  const v = parseFloat(e.target.value);
-                  if (!Number.isNaN(v) && v >= 0) setCommissionBps(v);
-                }}
-                className="font-num mt-1 w-full rounded-lg border border-slate-800 bg-[#070b12] px-2 py-1.5 text-xs text-white"
-              />
-            </div>
-          </div>
-
-          {/* Gerçekçilik & Kalkan Filtreleri */}
-          <div className="rounded-lg border border-slate-800 bg-[#090e18] p-2.5 space-y-2">
-            <div className="text-[11px] font-medium text-slate-300">Veri Gerçekçiliği & Kalkanlar</div>
-            <label className="flex items-center justify-between text-[11px] text-slate-300 cursor-pointer">
-              <span>Dinamik Seans Spread&apos;i</span>
-              <input
-                type="checkbox"
-                checked={useDynamicSpread}
-                onChange={(e) => setUseDynamicSpread(e.target.checked)}
-                className="accent-blue-500"
-              />
-            </label>
-            <label className="flex items-center justify-between text-[11px] text-slate-300 cursor-pointer">
-              <span>4Y Haber Kalkanı ({newsEventsCount > 0 ? `${newsEventsCount} olay` : 'TV'})</span>
-              <input
-                type="checkbox"
-                checked={useNewsShield}
-                onChange={(e) => setUseNewsShield(e.target.checked)}
-                className="accent-blue-500"
-              />
-            </label>
-            <label className="flex items-center justify-between text-[11px] text-slate-300 cursor-pointer">
-              <span>Sadece ICT Killzone (LDN/NY)</span>
-              <input
-                type="checkbox"
-                checked={killzoneOnly}
-                onChange={(e) => setKillzoneOnly(e.target.checked)}
-                className="accent-blue-500"
-              />
-            </label>
-            {newsEventsCount < 100 && (
-              <button
-                type="button"
-                disabled={syncingNews}
-                onClick={async () => {
-                  setSyncingNews(true);
-                  try {
-                    const r = await api.syncHistoricalNews(4);
-                    setNewsEventsCount(r.status.events_count);
-                  } finally {
-                    setSyncingNews(false);
-                  }
-                }}
-                className="w-full rounded border border-slate-700 py-1 text-[10px] text-cyan-300 hover:border-cyan-500 disabled:opacity-50"
-              >
-                {syncingNews ? 'Haber Arşivi İndiriliyor...' : '4 Yıllık Haber Takvimini İndir'}
-              </button>
-            )}
-          </div>
-
-          {/* Çoklu Strateji Seçimi */}
-          <div>
-            <div className="text-[11px] text-slate-400 mb-1.5">Karşılaştırılacak Stratejiler</div>
-            <div className="space-y-1.5">
-              {strategies.map((s) => {
-                const effTf = (s.default_timeframe || s.recommended_timeframe || '1h').toUpperCase();
-                return (
-                  <label
-                    key={s.id}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#090e18] px-2.5 py-1.5 text-xs cursor-pointer"
-                  >
-                    <span className="text-slate-200 truncate">{s.name}</span>
-                    <span className="inline-flex items-center gap-1.5 shrink-0">
-                      <span className="font-num rounded bg-slate-800/90 border border-slate-700/70 px-1.5 py-0.5 text-[10px] text-cyan-300">
-                        {timeframeMode === 'strategy_default' ? effTf : timeframe.toUpperCase()}
-                      </span>
-                      <input
-                        type="checkbox"
-                        checked={selectedStrategies.includes(s.id)}
-                        onChange={() => toggleStrat(s.id)}
-                        className="accent-blue-500"
-                      />
-                    </span>
-                  </label>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Dinamik Strateji Parametreleri & Varsayılan Yönetimi */}
-          {activeStratMeta && (
-            <div className="border-t border-slate-800 pt-3 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-medium text-slate-300">
-                  Strateji Parametre & Varsayılanları
-                </span>
-                {isActiveStratDirty && (
-                  <span className="rounded bg-amber-500/15 border border-amber-500/40 px-1.5 py-0.5 text-[10px] text-amber-300">
-                    Kaydedilmedi
-                  </span>
-                )}
-              </div>
-
-              <div className="flex flex-wrap gap-1">
-                {strategies
-                  .filter((s) => selectedStrategies.includes(s.id))
-                  .map((s) => (
-                    <button
-                      key={s.id}
-                      type="button"
-                      onClick={() => {
-                        setActiveParamTab(s.id);
-                        setDefaultsMessage(null);
-                      }}
-                      className={`rounded px-2 py-0.5 text-[10px] ${
-                        activeParamTab === s.id
-                          ? 'bg-blue-500/20 text-blue-300 border border-blue-500/40'
-                          : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      {s.name.split(' ')[0]}
-                    </button>
-                  ))}
-              </div>
-
-              {/* Strateji Varsayılan Zaman Dilimi */}
-              <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#090e18] px-2.5 py-1.5">
-                <span className="text-[11px] text-slate-400">Varsayılan TF</span>
-                <select
-                  value={
-                    defaultTfMap[activeStratMeta.id] ||
-                    activeStratMeta.default_timeframe ||
-                    activeStratMeta.recommended_timeframe ||
-                    '1h'
-                  }
-                  onChange={(e) => {
-                    setDefaultTfMap((prev) => ({
-                      ...prev,
-                      [activeStratMeta.id]: e.target.value,
-                    }));
-                    setDefaultsMessage(null);
-                  }}
-                  className="rounded border border-slate-700 bg-[#070b12] px-2 py-0.5 text-[11px] font-num text-cyan-300"
-                >
-                  {TIMEFRAME_CHOICES.map((tf) => (
-                    <option key={tf} value={tf}>
-                      {tf.toUpperCase()}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {/* Stratejiye Özel SL / TP Ayarı */}
-              {(() => {
-                const curRisk = riskMap[activeStratMeta.id] || { ...DEFAULT_RISK_CFG };
-                const setRiskPatch = (patch: Partial<StrategyRiskConfig>) => {
-                  setRiskMap((prev) => ({
-                    ...prev,
-                    [activeStratMeta.id]: { ...(prev[activeStratMeta.id] || DEFAULT_RISK_CFG), ...patch },
-                  }));
-                  setDefaultsMessage(null);
-                };
-                return (
-                  <div className="rounded-lg border border-slate-800 bg-[#090e18] p-2 space-y-1.5">
-                    <div className="text-[10px] font-medium text-slate-400">
-                      Stratejiye Özel SL / TP
-                    </div>
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <div>
-                        <label className="text-[9px] text-slate-500">SL Modu</label>
-                        <select
-                          value={curRisk.sl_mode}
-                          onChange={(e) => {
-                            const m = e.target.value as StrategyRiskConfig['sl_mode'];
-                            setRiskPatch({
-                              sl_mode: m,
-                              sl_value:
-                                m === 'strategy'
-                                  ? null
-                                  : curRisk.sl_value ?? (m === 'atr' ? 1.5 : m === 'pips' ? 20 : 0.5),
-                            });
-                          }}
-                          className="mt-0.5 w-full rounded border border-slate-700 bg-[#070b12] px-1.5 py-1 text-[10px] text-slate-200"
-                        >
-                          <option value="strategy">Yapısal SL</option>
-                          <option value="atr">ATR (×ATR)</option>
-                          <option value="pips">Sabit Pip</option>
-                          <option value="pct">Yüzde (%)</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="text-[9px] text-slate-500">
-                          {curRisk.sl_mode === 'strategy' ? 'SL Değeri' : `SL (${curRisk.sl_mode.toUpperCase()})`}
-                        </label>
-                        <input
-                          type="number"
-                          disabled={curRisk.sl_mode === 'strategy'}
-                          step={curRisk.sl_mode === 'pips' ? 1 : 0.1}
-                          min={0.05}
-                          placeholder={curRisk.sl_mode === 'strategy' ? 'Oto' : ''}
-                          value={curRisk.sl_value ?? ''}
-                          onChange={(e) => {
-                            const v = parseFloat(e.target.value);
-                            setRiskPatch({ sl_value: Number.isNaN(v) || v <= 0 ? null : v });
-                          }}
-                          className="font-num mt-0.5 w-full rounded border border-slate-700 bg-[#070b12] px-1.5 py-1 text-[10px] text-rose-300 disabled:opacity-40"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[9px] text-slate-500">TP Modu</label>
-                        <select
-                          value={curRisk.tp_mode}
-                          onChange={(e) => {
-                            const m = e.target.value as StrategyRiskConfig['tp_mode'];
-                            setRiskPatch({
-                              tp_mode: m,
-                              tp_value:
-                                m === 'rr'
-                                  ? curRisk.tp_value
-                                  : curRisk.tp_value ?? (m === 'atr' ? 3.0 : m === 'pips' ? 40 : 1.0),
-                            });
-                          }}
-                          className="mt-0.5 w-full rounded border border-slate-700 bg-[#070b12] px-1.5 py-1 text-[10px] text-slate-200"
-                        >
-                          <option value="rr">R:R (×R)</option>
-                          <option value="atr">ATR (×ATR)</option>
-                          <option value="pips">Sabit Pip</option>
-                          <option value="pct">Yüzde (%)</option>
-                        </select>
-                      </div>
-                      <div>
-                        <label className="text-[9px] text-slate-500">
-                          {curRisk.tp_mode === 'rr' ? `TP (Global ${tpR}R)` : `TP (${curRisk.tp_mode.toUpperCase()})`}
-                        </label>
-                        <input
-                          type="number"
-                          step={curRisk.tp_mode === 'pips' ? 1 : 0.25}
-                          min={0.1}
-                          placeholder={curRisk.tp_mode === 'rr' ? `${tpR}` : ''}
-                          value={curRisk.tp_value ?? ''}
-                          onChange={(e) => {
-                            const v = parseFloat(e.target.value);
-                            setRiskPatch({ tp_value: Number.isNaN(v) || v <= 0 ? null : v });
-                          }}
-                          className="font-num mt-0.5 w-full rounded border border-slate-700 bg-[#070b12] px-1.5 py-1 text-[10px] text-emerald-300 placeholder:text-slate-600"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                );
-              })()}
-
-              <DynamicParamsForm
-                fields={activeStratMeta.fields}
-                values={paramMap[activeStratMeta.id] || activeStratMeta.defaults}
-                onChange={(next) => {
-                  setParamMap((prev) => ({ ...prev, [activeStratMeta.id]: next }));
-                  setDefaultsMessage(null);
-                }}
-                compact
-              />
-
-              <div className="grid grid-cols-3 gap-1.5 pt-1">
-                <button
-                  type="button"
-                  disabled={savingDefaults}
-                  onClick={() => handleSaveStrategyDefaults(activeStratMeta.id)}
-                  className="col-span-2 inline-flex items-center justify-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-600/20 py-1.5 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-600/30 disabled:opacity-50"
-                  title="Bu parametreleri ve varsayılan zaman dilimini tüm sistem (Kokpit, Tarayıcı, Otopilot, Backtest) için kalıcı kaydet"
-                >
-                  <Save className="h-3 w-3" />
-                  {savingDefaults ? 'Kaydediliyor...' : 'Varsayılan Kaydet'}
-                </button>
-                <button
-                  type="button"
-                  disabled={savingDefaults}
-                  onClick={() =>
-                    isActiveStratDirty
-                      ? handleRevertLocalDefaults(activeStratMeta)
-                      : handleResetStrategyDefaults(activeStratMeta.id)
-                  }
-                  className="inline-flex items-center justify-center gap-1 rounded-md border border-slate-700 bg-slate-900 py-1.5 text-[11px] text-slate-300 hover:text-white disabled:opacity-50"
-                  title={
-                    isActiveStratDirty
-                      ? 'Kaydedilmemiş değişiklikleri geri al'
-                      : 'Stratejiyi fabrika varsayılanlarına sıfırla'
-                  }
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  {isActiveStratDirty ? 'Geri Al' : 'Fabrika'}
-                </button>
-              </div>
-
-              {defaultsMessage && (
-                <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-300">
-                  {defaultsMessage}
-                </div>
-              )}
-            </div>
-          )}
-
-          <button
-            onClick={handleRun}
-            disabled={running || syncingArchive}
-            className="w-full inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
-          >
-            <Play className="h-3.5 w-3.5" />
-            {running ? '4 Yıllık Simülasyon Çalışıyor...' : 'Backtest Başlat'}
-          </button>
-        </div>
-
-        {/* Geçmiş Koşular */}
-        {history.length > 0 && (
-          <div className="rounded-xl border border-slate-800/80 bg-[#0d1320] p-3.5">
-            <div className="text-xs font-semibold text-slate-300 mb-2">Son Koşular</div>
-            <div className="space-y-1.5 max-h-56 overflow-y-auto">
-              {history.slice(0, 8).map((h) => (
-                <button
-                  key={h.id}
-                  onClick={async () => {
-                    const loaded = await api.getBacktestRun(h.id);
-                    setResult(loaded);
-                    setActiveSymbolFilter('ALL');
-                    applyStrategyChart(loaded, loaded.results[0], 'ALL');
-                  }}
-                  className="w-full rounded-lg border border-slate-800/70 bg-[#090e18] px-2.5 py-1.5 text-left hover:border-blue-500/50"
-                >
-                  <div className="flex items-center justify-between text-xs text-slate-200">
-                    <span className="font-semibold">
-                      {h.symbol} · {h.timeframe === 'auto' ? 'OTO TF' : h.timeframe.toUpperCase()}
-                    </span>
-                    <span className="text-[10px] text-slate-500">{h.source}</span>
-                  </div>
-                  <div className="text-[10px] text-slate-500">
-                    {h.strategies.length} strateji · {formatTimeInTz(h.created_at, timezone)}
-                  </div>
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
+        <BacktestConfigSidebar
+          symbolOptions={symbolOptions}
+          selectedSymbols={selectedSymbols}
+          setSelectedSymbols={setSelectedSymbols}
+          toggleSymbol={toggleSymbol}
+          primarySelectedSymbol={primarySelectedSymbol}
+          timeframeMode={timeframeMode}
+          setTimeframeMode={setTimeframeMode}
+          timeframe={timeframe}
+          setTimeframe={setTimeframe}
+          source={source}
+          setSource={setSource}
+          candleAlign={candleAlign}
+          setCandleAlign={setCandleAlign}
+          years={years}
+          setYears={setYears}
+          csvFiles={csvFiles}
+          csvName={csvName}
+          setCsvName={setCsvName}
+          handleUploadCsv={handleUploadCsv}
+          limit={limit}
+          setLimit={setLimit}
+          archiveStatuses={archiveStatuses}
+          readySelectedCount={readySelectedCount}
+          primaryArchiveStatus={primaryArchiveStatus}
+          syncingArchive={syncingArchive}
+          handleSyncArchive={handleSyncArchive}
+          initialBalance={initialBalance}
+          setInitialBalance={setInitialBalance}
+          riskPct={riskPct}
+          setRiskPct={setRiskPct}
+          tpR={tpR}
+          setTpR={setTpR}
+          commissionBps={commissionBps}
+          setCommissionBps={setCommissionBps}
+          useDynamicSpread={useDynamicSpread}
+          setUseDynamicSpread={setUseDynamicSpread}
+          useNewsShield={useNewsShield}
+          setUseNewsShield={setUseNewsShield}
+          killzoneOnly={killzoneOnly}
+          setKillzoneOnly={setKillzoneOnly}
+          newsEventsCount={newsEventsCount}
+          syncingNews={syncingNews}
+          onSyncNews={async () => {
+            setSyncingNews(true);
+            try {
+              const r = await api.syncHistoricalNews(4);
+              setNewsEventsCount(r.status.events_count);
+            } finally {
+              setSyncingNews(false);
+            }
+          }}
+          strategies={strategies}
+          selectedStrategies={selectedStrategies}
+          setSelectedStrategies={setSelectedStrategies}
+          toggleStrat={toggleStrat}
+          activeStratMeta={activeStratMeta}
+          activeParamTab={activeParamTab}
+          setActiveParamTab={setActiveParamTab}
+          paramMap={paramMap}
+          setParamMap={setParamMap}
+          riskMap={riskMap}
+          setRiskMap={setRiskMap}
+          isActiveStratDirty={isActiveStratDirty}
+          anyStratDirtyCount={anyStratDirtyCount}
+          onRevertLocalDefaults={handleRevertLocalDefaults}
+          running={running}
+          onRun={handleRun}
+        />
       </div>
 
-      {/* Sağ: UID Arama + Karşılaştırma Tablosu + Equity Curve + Yıllık Kırılım + Ortak Grafik + Etiketli İşlemler */}
+      {/* Sağ: UID Arama + Geçmiş Açılır Menü + Karşılaştırma Tablosu + Equity Curve + Ortak Grafik + Etiketli İşlemler */}
       <div className="lg:col-span-8 xl:col-span-9 flex flex-col gap-4">
-        {/* Üst Hızlı UID İşlem Arama & Bildirim Çubuğu */}
+        {/* Üst Hızlı UID İşlem Arama & Geçmiş Backtest Seçici Çubuğu */}
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800/80 bg-[#0d1320] px-3.5 py-2">
           <form onSubmit={handleFindByUid} className="flex flex-1 min-w-[240px] items-center gap-2">
             <Search className="h-3.5 w-3.5 text-slate-500 shrink-0" />
@@ -1572,12 +930,24 @@ export const BacktestStudio: React.FC<Props> = ({
               {searchingUid ? 'Aranıyor...' : 'İşlemi Aç'}
             </button>
           </form>
-          {toast && (
-            <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] text-emerald-300">
-              <Check className="h-3 w-3" />
-              {toast}
-            </span>
-          )}
+
+          <div className="flex items-center gap-2 shrink-0">
+            {toast && (
+              <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] text-emerald-300">
+                <Check className="h-3 w-3" />
+                {toast}
+              </span>
+            )}
+            <BacktestHistoryDropdown
+              history={history}
+              activeRunId={result?.run_id}
+              timezone={timezone}
+              loadingRunId={loadingHistoryId}
+              refreshing={refreshingHistory}
+              onSelectRun={handleLoadHistoryRun}
+              onRefreshHistory={handleRefreshHistory}
+            />
+          </div>
         </div>
 
         {error && (
@@ -1607,7 +977,6 @@ export const BacktestStudio: React.FC<Props> = ({
               displayedComparison={displayedComparison}
               displayedEquityResults={displayedEquityResults}
               displayedYearly={displayedYearly}
-              savingDefaults={savingDefaults}
               timezone={timezone}
               onSelectSymbolFilter={(sym) => {
                 setActiveSymbolFilter(sym);
@@ -1616,7 +985,6 @@ export const BacktestStudio: React.FC<Props> = ({
               onSelectStrategyRow={(found) => {
                 applyStrategyChart(result, found, activeSymbolFilter);
               }}
-              onSaveStrategyDefaults={handleSaveStrategyDefaults}
             />
 
             {/* Seçili Strateji Ortak Grafik Paneli & Etiket Sekmeli İşlem Geçmişi */}

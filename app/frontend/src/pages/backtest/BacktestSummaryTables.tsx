@@ -1,5 +1,4 @@
 import React from 'react';
-import { Save } from 'lucide-react';
 import { EquityChart } from '../../components/EquityChart';
 import type {
   BacktestRunResult,
@@ -17,15 +16,9 @@ interface Props {
   displayedComparison: BacktestRunResult['comparison'];
   displayedEquityResults: BacktestStrategyResult[];
   displayedYearly: BacktestYearlyRow[];
-  savingDefaults: boolean;
   timezone: ChartTimezoneId;
   onSelectSymbolFilter: (sym: string) => void;
   onSelectStrategyRow: (found: BacktestStrategyResult | undefined) => void;
-  onSaveStrategyDefaults: (
-    stratId: string,
-    params: Record<string, unknown>,
-    timeframe?: string
-  ) => void;
 }
 
 export const BacktestSummaryTables: React.FC<Props> = ({
@@ -37,11 +30,9 @@ export const BacktestSummaryTables: React.FC<Props> = ({
   displayedComparison,
   displayedEquityResults,
   displayedYearly,
-  savingDefaults,
   timezone,
   onSelectSymbolFilter,
   onSelectStrategyRow,
-  onSaveStrategyDefaults,
 }) => {
   return (
     <>
@@ -224,24 +215,6 @@ export const BacktestSummaryTables: React.FC<Props> = ({
             Tam Dönem Bakiye Eğrisi (Equity Curve)
             {isMultiResult && activeSymbolFilter !== 'ALL' ? ` · ${activeSymbolFilter}` : ''}
           </div>
-          {selectedRes && (
-            <button
-              type="button"
-              disabled={savingDefaults}
-              onClick={() =>
-                onSaveStrategyDefaults(
-                  selectedRes.strategy_id,
-                  selectedRes.params,
-                  selectedRes.timeframe
-                )
-              }
-              className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-50"
-              title="Seçili stratejinin bu backtest koşusundaki parametrelerini sistem varsayılanı olarak kaydet"
-            >
-              <Save className="h-3 w-3" />
-              Bu Koşuyu Varsayılan Yap ({selectedRes.strategy_name.split(' ')[0]})
-            </button>
-          )}
         </div>
         <EquityChart results={displayedEquityResults} height={240} timezone={timezone} />
       </div>

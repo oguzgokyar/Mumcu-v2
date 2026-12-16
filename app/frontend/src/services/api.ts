@@ -238,6 +238,19 @@ export const api = {
         timeframe: string;
         source: string;
         strategies: string[];
+        summary?: {
+          coverage_years?: number;
+          timeframes_used?: string[];
+          symbols?: string[];
+          comparison?: Array<{
+            strategy_id: string;
+            strategy_name: string;
+            net_pnl: number;
+            net_return_pct: number;
+            total_trades: number;
+            win_rate_pct: number;
+          }>;
+        };
       }>;
     }>('/backtest/runs'),
   getBacktestRun: (runId: string) => request<BacktestRunResult>(`/backtest/runs/${encodeURIComponent(runId)}`),
