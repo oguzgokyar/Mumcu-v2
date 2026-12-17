@@ -280,6 +280,7 @@ export const api = {
           strategyId?: string;
           runId?: string;
           entryTime?: number;
+          exitTime?: number;
         }
   ) => {
     const q = new URLSearchParams({
@@ -294,6 +295,7 @@ export const api = {
       if (options.strategyId) q.set('strategy_id', options.strategyId);
       if (options.runId) q.set('run_id', options.runId);
       if (options.entryTime != null) q.set('entry_time', String(options.entryTime));
+      if (options.exitTime != null) q.set('exit_time', String(options.exitTime));
     }
     return request<{
       symbol: string;

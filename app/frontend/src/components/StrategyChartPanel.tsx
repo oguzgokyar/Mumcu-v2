@@ -12,7 +12,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Eye, EyeOff, Layers, Maximize2, Minimize2 } from 'lucide-react';
 import { ChartCanvas, type LayerVisibility } from './ChartCanvas';
-import type { ChartDensityMode, SetupHighlight } from './SmcChartPrimitives';
+import type { SetupHighlight } from './SmcChartPrimitives';
 import type {
   BacktestTrade,
   BarData,
@@ -23,25 +23,6 @@ import type {
   TradeItem,
 } from '../types';
 import type { ChartTimezoneId } from '../utils/timezone';
-
-const DENSITY_STORAGE_KEY = 'smc_chart_density';
-const DENSITY_EVENT = 'smc-chart-density-change';
-
-const DENSITY_OPTIONS: Array<{ id: ChartDensityMode; label: string; title: string }> = [
-  { id: 'focus', label: 'Odak', title: 'Yalnızca aktif kurulum (primary) ve R:R — en sade görünüm' },
-  { id: 'balanced', label: 'Dengeli', title: 'Aktif kurulum + en güncel 3-4 kırılmamış seviye (çakışmasız)' },
-  { id: 'all', label: 'Tümü', title: 'Tüm geçmiş ve kırılmış bölgeler dahil (çakışma korumalı)' },
-];
-
-function loadSavedDensity(): ChartDensityMode {
-  try {
-    const raw = window.localStorage.getItem(DENSITY_STORAGE_KEY);
-    if (raw === 'focus' || raw === 'balanced' || raw === 'all') return raw;
-  } catch {
-    // ignore
-  }
-  return 'balanced';
-}
 
 const LAYER_ACTIVE_STYLES: Record<string, string> = {
   purple: 'border-purple-500/50 bg-purple-500/15 text-purple-300',
@@ -64,9 +45,24 @@ const ALL_LAYERS_OFF: LayerVisibility = {
   rrBox: true,
 };
 
-function layersFromMeta(meta: OverlayLayerMeta[] | undefined, keepRrBox = true): LayerVisibility {
+function layersFromMeta(
+  meta: OverlayLayerMeta[] | undefined,
+  keepRrBox = true,
+  overlays?: SmcOverlays | null
+): LayerVisibility {
   const next: LayerVisibility = { ...ALL_LAYERS_OFF, rrBox: keepRrBox };
-  if (!meta || meta.length === 0) return next;
+  if (!meta || meta.length === 0) {
+    if (overlays) {
+      next.fvg = (overlays.fvgs?.length ?? 0) > 0;
+      next.ob = (overlays.obs?.length ?? 0) > 0;
+      next.bos = (overlays.bos_choch?.length ?? 0) > 0;
+      next.liquidity = (overlays.liquidity?.length ?? 0) > 0;
+      next.swings = (overlays.swings?.length ?? 0) > 0;
+      next.indicators = (overlays.indicator_lines?.length ?? 0) > 0;
+      next.markers = (overlays.markers?.length ?? 0) > 0;
+    }
+    return next;
+  }
   for (const m of meta) {
     next[m.key] = Boolean(m.default_visible);
   }
@@ -130,34 +126,11 @@ export const StrategyChartPanel: React.FC<StrategyChartPanelProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [layers, setLayers] = useState<LayerVisibility>(() =>
-    layersFromMeta(overlays?.layers_meta)
+    layersFromMeta(overlays?.layers_meta, true, overlays)
   );
   const lastSchemaRef = useRef<string>('');
-  const [density, setDensity] = useState<ChartDensityMode>(() => loadSavedDensity());
   const [cleanChart, setCleanChart] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-
-  const handleChangeDensity = (next: ChartDensityMode) => {
-    setDensity(next);
-    setCleanChart(false);
-    try {
-      window.localStorage.setItem(DENSITY_STORAGE_KEY, next);
-      window.dispatchEvent(new CustomEvent(DENSITY_EVENT, { detail: next }));
-    } catch {
-      // ignore
-    }
-  };
-
-  useEffect(() => {
-    const onDensitySync = (e: Event) => {
-      const detail = (e as CustomEvent<ChartDensityMode>).detail;
-      if (detail === 'focus' || detail === 'balanced' || detail === 'all') {
-        setDensity(detail);
-      }
-    };
-    window.addEventListener(DENSITY_EVENT, onDensitySync);
-    return () => window.removeEventListener(DENSITY_EVENT, onDensitySync);
-  }, []);
 
   // 'H' kısayolu ile anında Sadece Mumlar aç/kapa (input içinde yazarken tetiklenmez)
   useEffect(() => {
@@ -178,16 +151,19 @@ export const StrategyChartPanel: React.FC<StrategyChartPanelProps> = ({
 
   // Strateji veya katman şeması değiştiğinde yalnızca o stratejinin geçerli katmanlarını aç
   useEffect(() => {
-    const meta = overlays?.layers_meta;
-    if (!meta) return;
-    const sig = `${overlays?.strategy_id || strategyId || ''}:${meta
-      .map((m) => `${m.key}:${m.default_visible ? 1 : 0}`)
-      .join(',')}`;
+    if (!overlays) return;
+    const meta = overlays.layers_meta;
+    const sig =
+      meta && meta.length > 0
+        ? `${overlays.strategy_id || strategyId || ''}:${meta
+            .map((m) => `${m.key}:${m.default_visible ? 1 : 0}`)
+            .join(',')}`
+        : `${overlays.strategy_id || strategyId || ''}:fallback:${overlays.fvgs?.length ? 1 : 0}${overlays.obs?.length ? 1 : 0}${overlays.bos_choch?.length ? 1 : 0}${overlays.liquidity?.length ? 1 : 0}${overlays.swings?.length ? 1 : 0}`;
     if (lastSchemaRef.current !== sig) {
       lastSchemaRef.current = sig;
-      setLayers((prev) => layersFromMeta(meta, prev.rrBox !== false));
+      setLayers((prev) => layersFromMeta(meta, prev.rrBox !== false, overlays));
     }
-  }, [overlays?.strategy_id, overlays?.layers_meta, strategyId]);
+  }, [overlays, strategyId]);
 
   // Native Fullscreen + Esc + Pencere yeniden boyutlandırma senkronizasyonu
   useEffect(() => {
@@ -269,25 +245,6 @@ export const StrategyChartPanel: React.FC<StrategyChartPanelProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {/* Görünüm Yoğunluğu: Odak | Dengeli | Tümü + Sadece Mumlar */}
-          <div className="inline-flex items-center rounded-md border border-slate-800 bg-[#070b12] p-0.5">
-            {DENSITY_OPTIONS.map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => handleChangeDensity(opt.id)}
-                title={opt.title}
-                className={`rounded px-2 py-0.5 text-[10px] font-semibold transition ${
-                  !cleanChart && density === opt.id
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-
           <button
             type="button"
             onClick={() => setCleanChart((prev) => !prev)}
@@ -400,7 +357,6 @@ export const StrategyChartPanel: React.FC<StrategyChartPanelProps> = ({
           bars={bars}
           overlays={overlays}
           layers={layers}
-          density={density}
           cleanChart={cleanChart}
           liveTick={liveTick}
           digits={digits}

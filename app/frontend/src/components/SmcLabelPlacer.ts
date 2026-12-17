@@ -7,8 +7,6 @@
  * 3. Boş yer kalmazsa düşük öncelikli (optional) etiketler gizlenir — yazı yığılması oluşmaz.
  */
 
-export type ChartDensityMode = 'focus' | 'balanced' | 'all';
-
 export interface LabelItem {
   priority: number;
   text: string;

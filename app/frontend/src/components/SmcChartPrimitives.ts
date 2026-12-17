@@ -3,7 +3,7 @@
  * - İki katmanlı Z-Order:
  *   1) 'bottom' (mumların arkası): Yarı saydam FVG, OB, POI ve R:R kutu dolguları (mumlar asla kapanmaz)
  *   2) 'top' (ön plan): BOS/CHoCH, Likidite çizgileri, işlem yolları ve LabelPlacer ile çakışmasız etiketler
- * - 3 kademeli yoğunluk modu ('focus' | 'balanced' | 'all') + zoom LOD + Sadece Mumlar modu
+ * - Aktif katmanlardaki tüm geçerli öğeler eksiksiz çizilir (primary önde, context daha hafif tonda)
  */
 
 import type {
@@ -17,9 +17,7 @@ import type {
   Time,
 } from 'lightweight-charts';
 import type { BacktestTrade, SmcOverlays, TradeItem } from '../types';
-import { LabelPlacer, type ChartDensityMode } from './SmcLabelPlacer';
-
-export type { ChartDensityMode } from './SmcLabelPlacer';
+import { LabelPlacer } from './SmcLabelPlacer';
 
 export interface SetupHighlight {
   direction: 'BUY' | 'SELL' | 'NONE';
@@ -44,7 +42,6 @@ export interface SmcPrimitiveState {
   strategyId?: string | null;
   overlays: SmcOverlays | null;
   layers: PrimitiveLayers;
-  density?: ChartDensityMode;
   cleanChart?: boolean;
   setup: SetupHighlight | null;
   openPositions: TradeItem[];
@@ -63,27 +60,11 @@ interface FilterableItem {
   swept?: boolean;
 }
 
-function selectByDensity<T extends FilterableItem>(
-  items: T[] | undefined,
-  density: ChartDensityMode,
-  opts: { allLimit: number; balancedLimit: number; focusFallbackLimit: number }
-): T[] {
+function orderPrimaryLast<T extends FilterableItem>(items: T[] | undefined): T[] {
   if (!items || items.length === 0) return [];
-  if (density === 'all') {
-    return [...items.slice(-opts.allLimit)].sort((a, b) =>
-      a.role === 'primary' ? 1 : b.role === 'primary' ? -1 : 0
-    );
-  }
-  const primaries = items.filter((x) => x.role === 'primary');
-  const activeRest = items.filter(
-    (x) => x.role !== 'primary' && !x.mitigated && !x.swept
+  return [...items].sort((a, b) =>
+    a.role === 'primary' ? 1 : b.role === 'primary' ? -1 : 0
   );
-  if (density === 'focus') {
-    if (primaries.length > 0) return primaries;
-    return activeRest.slice(-opts.focusFallbackLimit);
-  }
-  // balanced: tüm primary + en güncel birkaç kırılmamış context
-  return [...activeRest.slice(-opts.balancedLimit), ...primaries];
 }
 
 function dashFor(style?: 'solid' | 'dashed' | 'dotted', fallback: number[] = []): number[] {
@@ -128,14 +109,12 @@ function buildCoords(
     const lastT = barTimes[barCount - 1];
     if (epochSec < firstT) {
       const barsBefore = (firstT - epochSec) / stepSec;
-      if (barsBefore > 600) return null;
       return Math.max(-20, -barsBefore);
     }
     if (epochSec >= lastT) {
       const barsAfter = (epochSec - lastT) / stepSec;
       if (barsAfter < 1) return barCount - 1;
-      if (barsAfter > 16) return null;
-      return barCount - 1 + barsAfter;
+      return barCount - 1 + Math.min(barsAfter, 10);
     }
     let lo = 0;
     let hi = barCount - 1;
@@ -236,13 +215,12 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
     if (this.state.cleanChart) return;
     target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
       const st = this.state;
-      const density: ChartDensityMode = st.density ?? 'balanced';
       const c = buildCoords(this.chart, this.series, st, mediaSize.width, mediaSize.height);
       ctx.save();
       if (this.pass === 'zones') {
-        this._drawZonesPass(ctx, st, density, c);
+        this._drawZonesPass(ctx, st, c);
       } else {
-        this._drawForegroundPass(ctx, st, density, c);
+        this._drawForegroundPass(ctx, st, c);
       }
       ctx.restore();
     });
@@ -252,19 +230,12 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
   private _drawZonesPass(
     ctx: CanvasRenderingContext2D,
     st: SmcPrimitiveState,
-    density: ChartDensityMode,
     c: CoordHelpers
   ) {
-    const isBalanced = density === 'balanced';
-
     if (st.overlays) {
       // 1A. FVG Kutuları
       if (st.layers.fvg) {
-        const fvgs = selectByDensity(st.overlays.fvgs, density, {
-          allLimit: 10,
-          balancedLimit: 3,
-          focusFallbackLimit: 2,
-        });
+        const fvgs = orderPrimaryLast(st.overlays.fvgs);
         for (const f of fvgs) {
           const xr = c.clampX(f.start_time, f.end_time);
           const yTop = c.yOf(f.top);
@@ -280,31 +251,31 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
           ctx.fillStyle =
             f.fill_color ??
             (f.mitigated
-              ? 'rgba(168, 85, 247, 0.04)'
+              ? 'rgba(168, 85, 247, 0.05)'
               : isPrimary
                 ? isBull
                   ? 'rgba(168, 85, 247, 0.20)'
                   : 'rgba(217, 70, 239, 0.20)'
-                : isContext || isBalanced
+                : isContext
                   ? isBull
-                    ? 'rgba(168, 85, 247, 0.06)'
-                    : 'rgba(217, 70, 239, 0.06)'
+                    ? 'rgba(168, 85, 247, 0.08)'
+                    : 'rgba(217, 70, 239, 0.08)'
                   : isBull
-                    ? 'rgba(168, 85, 247, 0.12)'
-                    : 'rgba(217, 70, 239, 0.12)');
+                    ? 'rgba(168, 85, 247, 0.13)'
+                    : 'rgba(217, 70, 239, 0.13)');
           ctx.strokeStyle =
             f.border_color ??
             (f.mitigated
-              ? 'rgba(168, 85, 247, 0.20)'
+              ? 'rgba(168, 85, 247, 0.26)'
               : isPrimary
                 ? isBull
                   ? 'rgba(192, 132, 252, 0.90)'
                   : 'rgba(232, 121, 249, 0.90)'
-                : isContext || isBalanced
-                  ? 'rgba(168, 85, 247, 0.32)'
+                : isContext
+                  ? 'rgba(168, 85, 247, 0.38)'
                   : isBull
-                    ? 'rgba(168, 85, 247, 0.58)'
-                    : 'rgba(217, 70, 239, 0.58)');
+                    ? 'rgba(168, 85, 247, 0.60)'
+                    : 'rgba(217, 70, 239, 0.60)');
           ctx.lineWidth = f.line_width ?? (isPrimary ? 1.5 : 1);
           ctx.setLineDash(dashFor(f.line_style, f.mitigated ? [2, 3] : isPrimary ? [] : [4, 3]));
           ctx.fillRect(x1, top, x2 - x1, height);
@@ -315,11 +286,7 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
 
       // 1B. Order Block Kutuları
       if (st.layers.ob) {
-        const obs = selectByDensity(st.overlays.obs, density, {
-          allLimit: 8,
-          balancedLimit: 3,
-          focusFallbackLimit: 2,
-        });
+        const obs = orderPrimaryLast(st.overlays.obs);
         for (const ob of obs) {
           const xr = c.clampX(ob.start_time, ob.end_time);
           const yTop = c.yOf(ob.top);
@@ -335,30 +302,30 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
           ctx.fillStyle =
             ob.fill_color ??
             (ob.mitigated
-              ? 'rgba(6, 182, 212, 0.04)'
+              ? 'rgba(6, 182, 212, 0.05)'
               : isPrimary
                 ? isBull
                   ? 'rgba(6, 182, 212, 0.20)'
                   : 'rgba(249, 115, 22, 0.20)'
-                : isContext || isBalanced
+                : isContext
                   ? isBull
-                    ? 'rgba(6, 182, 212, 0.06)'
-                    : 'rgba(249, 115, 22, 0.06)'
+                    ? 'rgba(6, 182, 212, 0.08)'
+                    : 'rgba(249, 115, 22, 0.08)'
                   : isBull
                     ? 'rgba(6, 182, 212, 0.14)'
                     : 'rgba(249, 115, 22, 0.14)');
           ctx.strokeStyle =
             ob.border_color ??
             (ob.mitigated
-              ? 'rgba(100, 116, 139, 0.22)'
+              ? 'rgba(100, 116, 139, 0.28)'
               : isPrimary
                 ? isBull
                   ? 'rgba(34, 211, 238, 0.90)'
                   : 'rgba(251, 146, 60, 0.90)'
-                : isContext || isBalanced
+                : isContext
                   ? isBull
-                    ? 'rgba(6, 182, 212, 0.34)'
-                    : 'rgba(249, 115, 22, 0.34)'
+                    ? 'rgba(6, 182, 212, 0.40)'
+                    : 'rgba(249, 115, 22, 0.40)'
                   : isBull
                     ? 'rgba(6, 182, 212, 0.72)'
                     : 'rgba(249, 115, 22, 0.72)');
@@ -457,20 +424,15 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
   private _drawForegroundPass(
     ctx: CanvasRenderingContext2D,
     st: SmcPrimitiveState,
-    density: ChartDensityMode,
     c: CoordHelpers
   ) {
     const labels = new LabelPlacer();
-    const showContextLabels = density === 'all' || (density === 'balanced' && !c.zoomedOut);
+    const showContextLabels = !c.zoomedOut;
 
     if (st.overlays) {
       // FVG Etiketlerini Kuyruğa Ekle
       if (st.layers.fvg) {
-        const fvgs = selectByDensity(st.overlays.fvgs, density, {
-          allLimit: 10,
-          balancedLimit: 3,
-          focusFallbackLimit: 2,
-        });
+        const fvgs = orderPrimaryLast(st.overlays.fvgs);
         for (const f of fvgs) {
           if (f.mitigated) continue;
           const xr = c.clampX(f.start_time, f.end_time);
@@ -511,11 +473,7 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
 
       // OB Etiketlerini Kuyruğa Ekle
       if (st.layers.ob) {
-        const obs = selectByDensity(st.overlays.obs, density, {
-          allLimit: 8,
-          balancedLimit: 3,
-          focusFallbackLimit: 2,
-        });
+        const obs = orderPrimaryLast(st.overlays.obs);
         for (const ob of obs) {
           if (ob.mitigated) continue;
           const xr = c.clampX(ob.start_time, ob.end_time);
@@ -568,11 +526,7 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
 
       // 1C. BOS & CHoCH Kırılım Çizgileri
       if (st.layers.bos) {
-        const bosList = selectByDensity(st.overlays.bos_choch, density, {
-          allLimit: 10,
-          balancedLimit: 4,
-          focusFallbackLimit: 2,
-        });
+        const bosList = orderPrimaryLast(st.overlays.bos_choch);
         for (const bc of bosList) {
           const xr = c.clampX(bc.start_time, bc.end_time);
           const y = c.yOf(bc.price);
@@ -589,7 +543,7 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
                 : '#fbbf24');
 
           ctx.save();
-          if (isContext) ctx.globalAlpha = density === 'balanced' ? 0.42 : 0.55;
+          if (isContext) ctx.globalAlpha = 0.55;
           ctx.strokeStyle = baseColor;
           ctx.lineWidth = bc.line_width ?? (isPrimary ? 1.8 : 1.05);
           ctx.setLineDash(dashFor(bc.line_style, isPrimary ? [] : [4, 3]));
@@ -619,11 +573,7 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
 
       // 1D. Likidite & Sweep Seviyeleri
       if (st.layers.liquidity) {
-        const liqList = selectByDensity(st.overlays.liquidity, density, {
-          allLimit: 8,
-          balancedLimit: 3,
-          focusFallbackLimit: 2,
-        });
+        const liqList = orderPrimaryLast(st.overlays.liquidity);
         for (const lq of liqList) {
           const xr = c.clampX(lq.start_time, lq.end_time);
           const y = c.yOf(lq.price);
@@ -636,14 +586,14 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
             (isPrimary
               ? '#fbbf24'
               : lq.swept
-                ? 'rgba(250, 204, 21, 0.42)'
-                : 'rgba(250, 204, 21, 0.80)');
+                ? 'rgba(250, 204, 21, 0.62)'
+                : 'rgba(250, 204, 21, 0.85)');
 
           ctx.save();
-          if (isContext && !lq.color) ctx.globalAlpha = density === 'balanced' ? 0.5 : 0.6;
+          if (isContext && !lq.color) ctx.globalAlpha = 0.65;
           ctx.strokeStyle = color;
-          ctx.lineWidth = lq.line_width ?? (isPrimary ? 1.5 : 1);
-          ctx.setLineDash(dashFor(lq.line_style, isPrimary ? [5, 3] : [2, 3]));
+          ctx.lineWidth = lq.line_width ?? (isPrimary ? 1.5 : 1.1);
+          ctx.setLineDash(dashFor(lq.line_style, isPrimary ? [5, 3] : [3, 3]));
           ctx.beginPath();
           ctx.moveTo(x1, y);
           ctx.lineTo(x2, y);
@@ -759,8 +709,8 @@ class SmcPaneRenderer implements ISeriesPrimitivePaneRenderer {
       }
     }
 
-    // 4A. Backtest Tüm İşlemler (Odak modunda yalnızca seçili işlem gösterilir)
-    if (st.showAllTrades && density !== 'focus' && st.allTrades.length > 0) {
+    // 4A. Backtest Tüm İşlemler
+    if (st.showAllTrades && st.allTrades.length > 0) {
       for (const tr of st.allTrades) {
         if (st.selectedTrade && tr.id === st.selectedTrade.id) continue;
         const x1 = c.xOf(tr.entry_time);

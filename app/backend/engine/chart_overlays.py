@@ -41,6 +41,69 @@ _WINDOW_BARS_CACHE: OrderedDict[tuple[str, str, int, int], tuple[list[OHLCVBar],
 _WINDOW_CACHE_MAX = 32
 
 
+_LAYER_KEY_TO_FIELD: dict[str, str] = {
+    "fvg": "fvgs",
+    "ob": "obs",
+    "bos": "bos_choch",
+    "liquidity": "liquidity",
+    "swings": "swings",
+    "indicators": "indicator_lines",
+    "markers": "markers",
+}
+
+
+def stitch_archive_prefix_safe(
+    live_bars: list[OHLCVBar],
+    arch_bars: list[OHLCVBar],
+    *,
+    timeframe: str,
+    target_limit: int | None = None,
+) -> tuple[list[OHLCVBar], bool]:
+    """
+    Canlı mumlar yetersiz olduğunda yerel arşiv ön-ekini güvenli biçimde birleştirir.
+    Arşiv sonu ile canlı başlangıcı arasında normal hafta sonu/tatil sınırını aşan
+    (intraday > 76 saat, 1D > 10 gün) kopukluk varsa sahte fiyat uçurumu oluşturmamak
+    için dikiş yapmaz ve canlı mumları olduğu gibi döndürür.
+    """
+    if not arch_bars:
+        return list(live_bars), False
+    if not live_bars:
+        sliced = arch_bars[-target_limit:] if target_limit else list(arch_bars)
+        return sliced, True
+
+    tf_sec = TF_SECONDS.get(timeframe.lower(), 900)
+    max_gap_sec = 86400 * 10 if tf_sec >= 86400 else 3600 * 76
+    first_live_ts = int(live_bars[0].timestamp.timestamp())
+    prefix = [b for b in arch_bars if int(b.timestamp.timestamp()) < first_live_ts]
+    if not prefix:
+        sliced = live_bars[-target_limit:] if target_limit else list(live_bars)
+        return sliced, False
+
+    last_arch_ts = int(prefix[-1].timestamp.timestamp())
+    if (first_live_ts - last_arch_ts) > max_gap_sec:
+        sliced = live_bars[-target_limit:] if target_limit else list(live_bars)
+        return sliced, False
+
+    merged = _merge_sorted_bars([prefix, live_bars])
+    if target_limit:
+        merged = merged[-target_limit:]
+    return merged, True
+
+
+def _sync_layers_meta_counts(overlays: dict[str, Any]) -> None:
+    """Kırpma sonrası `layers_meta[].count` değerlerini gerçek nihai dizi uzunluklarıyla eşitler."""
+    meta = overlays.get("layers_meta")
+    if not isinstance(meta, list):
+        return
+    for item in meta:
+        if not isinstance(item, dict):
+            continue
+        field = _LAYER_KEY_TO_FIELD.get(str(item.get("key", "")))
+        if field is not None:
+            seq = overlays.get(field)
+            item["count"] = len(seq) if isinstance(seq, list) else 0
+
+
 def _trim_indicator_lines(
     lines: list[dict[str, Any]],
     min_time: int | None,
@@ -154,13 +217,12 @@ async def load_htf_bars_for_strategies(
                         count=target_bars,
                     )
                     if arch_bars:
-                        first_live_ts = bars[0].timestamp if bars else None
-                        prefix = [
-                            b
-                            for b in arch_bars
-                            if first_live_ts is None or b.timestamp < first_live_ts
-                        ]
-                        bars = _merge_sorted_bars([prefix, bars])[-target_bars:]
+                        bars, _ = stitch_archive_prefix_safe(
+                            bars,
+                            arch_bars,
+                            timeframe=htf_l,
+                            target_limit=target_bars,
+                        )
                 except Exception:
                     pass
             return htf_l, closed_only_bars(bars)
@@ -311,7 +373,16 @@ def build_strategy_chart_bundle(
             overlays["swings"] = [
                 sw for sw in overlays["swings"] if int(sw.get("time", 0)) >= visible_start_time
             ]
+        if overlays.get("liquidity"):
+            overlays["liquidity"] = [
+                lq for lq in overlays["liquidity"] if int(lq.get("end_time", 0)) >= visible_start_time
+            ]
+        if overlays.get("bos_choch"):
+            overlays["bos_choch"] = [
+                bc for bc in overlays["bos_choch"] if int(bc.get("end_time", 0)) >= visible_start_time
+            ]
 
+    _sync_layers_meta_counts(overlays)
     overlays["strategy_id"] = strategy.id
     return decision, overlays
 
@@ -555,14 +626,13 @@ async def load_cockpit_window_bars(
                     stitch_live=False,
                 )
                 if arch_bars:
-                    first_live_ts = int(live_bars[0].timestamp.timestamp()) if live_bars else None
-                    prefix = [
-                        b
-                        for b in arch_bars
-                        if first_live_ts is None or int(b.timestamp.timestamp()) < first_live_ts
-                    ]
-                    live_bars = _merge_sorted_bars([prefix, live_bars])
-                    used_source = f"archive+{used_source}"
+                    live_bars, stitched = stitch_archive_prefix_safe(
+                        live_bars,
+                        arch_bars,
+                        timeframe=tf,
+                    )
+                    if stitched:
+                        used_source = f"archive+{used_source}"
             except Exception:
                 pass
 
@@ -636,7 +706,7 @@ async def load_cockpit_window_bars(
                 symbol,
                 timeframe=tf,
                 limit=700,
-                closed_only=True,
+                closed_only=False,
                 cache_ttl_seconds=12.0,
             )
             q_start_ep = int(query_start_dt.timestamp())
@@ -653,7 +723,12 @@ async def load_cockpit_window_bars(
         except Exception:
             live_subset = []
 
-    merged = _merge_sorted_bars([arch_bars, live_subset])
+    if live_subset and arch_bars and entry_epoch >= int(live_subset[0].timestamp.timestamp()):
+        merged, stitched = stitch_archive_prefix_safe(live_subset, arch_bars, timeframe=tf)
+        if not stitched:
+            sources = [s for s in sources if s != "archive"]
+    else:
+        merged = _merge_sorted_bars([arch_bars, live_subset])
     used_source = "+".join(sources) if sources else "archive"
 
     if not merged:

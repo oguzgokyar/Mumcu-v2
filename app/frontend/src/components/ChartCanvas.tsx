@@ -13,7 +13,6 @@ import {
 } from 'lightweight-charts';
 import {
   SmcVisualPrimitive,
-  type ChartDensityMode,
   type SetupHighlight,
 } from './SmcChartPrimitives';
 import type { BacktestTrade, BarData, LiveTick, SmcOverlays, TradeItem } from '../types';
@@ -41,7 +40,6 @@ interface Props {
   bars: BarData[];
   overlays?: SmcOverlays | null;
   layers: LayerVisibility;
-  density?: ChartDensityMode;
   cleanChart?: boolean;
   liveTick?: LiveTick | null;
   digits?: number;
@@ -80,7 +78,6 @@ export const ChartCanvas: React.FC<Props> = ({
   bars,
   overlays,
   layers,
-  density = 'balanced',
   cleanChart = false,
   liveTick,
   digits = 2,
@@ -161,7 +158,6 @@ export const ChartCanvas: React.FC<Props> = ({
       strategyId: null,
       overlays: null,
       layers: { fvg: true, ob: true, bos: true, liquidity: true, rrBox: true },
-      density: 'balanced',
       cleanChart: false,
       setup: null,
       openPositions: [],
@@ -289,7 +285,6 @@ export const ChartCanvas: React.FC<Props> = ({
         liquidity: layers.liquidity,
         rrBox: showRR,
       },
-      density,
       cleanChart,
       setup: setupHighlight,
       openPositions,
@@ -314,6 +309,16 @@ export const ChartCanvas: React.FC<Props> = ({
     if (!cleanChart && layers.indicators !== false && overlays?.indicator_lines?.length) {
       for (const specLine of overlays.indicator_lines) {
         if (!specLine.points || specLine.points.length === 0) continue;
+        const ptMap = new Map<number, number>();
+        for (const pt of specLine.points) {
+          if (Number.isFinite(pt.time) && Number.isFinite(pt.value)) {
+            ptMap.set(pt.time, pt.value);
+          }
+        }
+        const cleanPts = Array.from(ptMap.entries())
+          .sort((a, b) => a[0] - b[0])
+          .map(([t, v]) => ({ time: t as Time, value: v }));
+        if (cleanPts.length === 0) continue;
         const ls = chart.addLineSeries({
           color: specLine.color,
           lineWidth: (specLine.lineWidth === 2 ? 2 : 1) as 1 | 2,
@@ -322,32 +327,30 @@ export const ChartCanvas: React.FC<Props> = ({
           lastValueVisible: true,
           crosshairMarkerVisible: false,
         });
-        ls.setData(specLine.points.map((pt) => ({ time: pt.time as Time, value: pt.value })));
+        ls.setData(cleanPts);
         indicatorSeriesRef.current.push(ls);
       }
     }
 
-    // Markerlar: Strateji özel marker'ları (SWEEP, RSI2) + isteğe bağlı Swings (yoğunluk moduna göre)
+    // Markerlar: Strateji özel marker'ları (SWEEP, MSB, RSI2) + Swings (aktifse tümü görünür)
     const markers: SeriesMarker<Time>[] = [];
-    const markerCap = density === 'focus' ? 8 : density === 'balanced' ? 14 : 24;
-    const swingsPrimaryByStrategy = Boolean(
-      overlays?.layers_meta?.some((m) => m.key === 'swings' && m.default_visible)
-    );
-    const swingCap = swingsPrimaryByStrategy
-      ? density === 'focus'
-        ? 12
-        : density === 'balanced'
-          ? 24
-          : 40
-      : density === 'focus'
-        ? 0
-        : density === 'balanced'
-          ? 12
-          : 24;
+    const barTimeSet = new Set(barTimes);
+    const firstBarT = barTimes.length > 0 ? barTimes[0] : null;
+    const lastBarT = barTimes.length > 0 ? barTimes[barTimes.length - 1] : null;
+    const resolveMarkerTime = (t: number): number | null => {
+      if (firstBarT === null || lastBarT === null) return null;
+      if (barTimeSet.has(t)) return t;
+      if (t < firstBarT - barStep || t > lastBarT + barStep) return null;
+      const idx = findBarLogicalIndex(barTimes, t);
+      return barTimes[idx] ?? null;
+    };
+
     if (!cleanChart && overlays && layers.markers !== false && overlays.markers?.length) {
-      for (const mk of overlays.markers.slice(-markerCap)) {
+      for (const mk of overlays.markers.slice(-60)) {
+        const snapped = resolveMarkerTime(mk.time);
+        if (snapped === null) continue;
         markers.push({
-          time: mk.time as Time,
+          time: snapped as Time,
           position: mk.position,
           shape: mk.shape,
           color: mk.color,
@@ -355,10 +358,12 @@ export const ChartCanvas: React.FC<Props> = ({
         });
       }
     }
-    if (!cleanChart && swingCap > 0 && overlays && layers.swings) {
-      for (const sw of overlays.swings.slice(-swingCap)) {
+    if (!cleanChart && overlays && layers.swings && overlays.swings?.length) {
+      for (const sw of overlays.swings.slice(-60)) {
+        const snapped = resolveMarkerTime(sw.time);
+        if (snapped === null) continue;
         markers.push({
-          time: sw.time as Time,
+          time: snapped as Time,
           position: sw.direction === 'high' ? 'aboveBar' : 'belowBar',
           shape: 'circle',
           color:
@@ -442,7 +447,6 @@ export const ChartCanvas: React.FC<Props> = ({
     bars,
     overlays,
     layers,
-    density,
     cleanChart,
     digits,
     setupHighlight,
@@ -472,8 +476,22 @@ export const ChartCanvas: React.FC<Props> = ({
     // Eski/gecikmiş tick mevcut mumdan önceki bir döneme aitse yoksay
     if (elapsed < 0) return;
 
-    // Yeni mum periyoduna geçildiyse: kapanmış önceki mumu ezme, yeni mum aç ve REST senkronu iste
-    if (step < 86400 && elapsed >= step) {
+    // Yeni mum periyoduna geçildiyse (1D dahil): kapanmış önceki mumu ezme, yeni mum aç ve REST senkronu iste
+    if (elapsed >= step) {
+      // Büyük veri/hafta sonu boşluğunda düz hayalet mum enjekte etme; yalnızca REST senkronu iste
+      if (elapsed > step * 12) {
+        if (lastRolloverRef.current !== tickEpoch && onBarRolloverRef.current) {
+          lastRolloverRef.current = tickEpoch;
+          if (rolloverTimerRef.current !== null) {
+            window.clearTimeout(rolloverTimerRef.current);
+          }
+          rolloverTimerRef.current = window.setTimeout(() => {
+            rolloverTimerRef.current = null;
+            onBarRolloverRef.current?.();
+          }, 1500);
+        }
+        return;
+      }
       const nextTime = last.time + Math.floor(elapsed / step) * step;
       const nextBar: BarData = {
         time: nextTime,

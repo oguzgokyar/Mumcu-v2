@@ -16,7 +16,10 @@ from app.backend.common.market_context import (
     detect_smt_divergence,
     estimate_spread_pips,
 )
-from app.backend.engine.chart_overlays import build_cockpit_multi_decisions
+from app.backend.engine.chart_overlays import (
+    build_cockpit_multi_decisions,
+    stitch_archive_prefix_safe,
+)
 from app.backend.engine.smc_causal import closed_only_bars
 
 router = APIRouter()
@@ -169,10 +172,14 @@ async def market_live_view(
             norm, timeframe=timeframe, count=limit
         )
         if arch_bars:
-            first_live_ts = bars[0].timestamp if bars else None
-            prefix = [b for b in arch_bars if first_live_ts is None or b.timestamp < first_live_ts]
-            bars = (prefix + bars)[-limit:]
-            used_source = f"archive+{used_source}"
+            bars, stitched = stitch_archive_prefix_safe(
+                bars,
+                arch_bars,
+                timeframe=timeframe,
+                target_limit=limit,
+            )
+            if stitched:
+                used_source = f"archive+{used_source}"
 
     closed = closed_only_bars(bars)
     live_price = tick.mid if tick else (bars[-1].close if bars else 0.0)
@@ -216,7 +223,7 @@ async def market_live_view(
 
     price_basis = (
         "MID (ScoreCM)"
-        if ("biquote" in used_source or used_source == "cache") and spec.provider == "biquote"
+        if ("biquote" in used_source or "cache" in used_source) and spec.provider == "biquote"
         else ("LAST (Yahoo)" if "yahoo" in used_source or spec.provider == "yahoo" else "CSV")
     )
 

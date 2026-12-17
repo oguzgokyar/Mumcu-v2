@@ -309,6 +309,7 @@ export const BacktestStudio: React.FC<Props> = ({
           strategyId: targetStratId,
           runId: runRes.run_id,
           entryTime: trade.entry_time,
+          exitTime: trade.exit_time,
         });
         if (win.bars.length > 0) {
           setChartBars(win.bars);

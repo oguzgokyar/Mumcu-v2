@@ -688,3 +688,106 @@ def test_htf_inspection_keeps_held_sweeps_and_5m_overlay_no_zero_width():
         assert lq["end_time"] > lq["start_time"], f"Sıfır genişlikli overlay çizgisi: {lq}"
 
 
+def test_recep_all_timeframes_use_own_external_swings_and_never_generic_smc():
+    """
+    1m, 30m, 4h, 1d ve HTF verisiz 5m seçildiğinde Recep stratejisi asla genel SMC
+    fallback'ine (iç yapılı fraktal swing / FVG / OB / BOS) düşmemeli; yalnızca
+    kendi 4-mum dış swing + geçerli sweep katmanlarını döndürmelidir.
+    """
+    strat = RecepHtfMsbStrategy()
+    base_1h = _build_htf_series_with_internal_and_sweep(invalidate_after=False)
+    t0 = base_1h[0].timestamp
+    for tf, step_sec in [("1m", 60), ("30m", 1800), ("4h", 14400), ("1d", 86400), ("5m", 300)]:
+        bars_tf = [
+            _bar(i, b.open, b.high, b.low, b.close, tf=tf, step_sec=step_sec, start=t0)
+            for i, b in enumerate(base_1h)
+        ]
+        # 40 mum sınırını aşmak için sonuna sakin konsolidasyon ekle (iç yapı 2015/2005 hâlâ dışlanmalı!)
+        for k in range(len(bars_tf), 44):
+            bars_tf.append(_bar(k, 2025, 2028, 2023, 2026, tf=tf, step_sec=step_sec, start=t0))
+
+        ctx = StrategyContext(symbol="XAUUSD", timeframe=tf, bars=bars_tf, live_price=bars_tf[-1].close)
+        dec = strat.evaluate(ctx)
+        ov = strat.build_overlays(ctx, dec)
+
+        # Genel SMC'ye ait FVG/OB/BOS asla üretilmemeli
+        assert ov["fvgs"] == []
+        assert ov["obs"] == []
+        assert ov["bos_choch"] == []
+        # İç yapı tepe 2015.0 ve iç yapı dip 2005.0 kesinlikle dış swing listesine girmemeli!
+        sw_prices = [s["price"] for s in ov["swings"]]
+        assert 2030.0 in sw_prices
+        assert 2015.0 not in sw_prices
+        assert 2005.0 not in sw_prices
+        # Geçerli sweep (2030.0) kendi TF etiketiyle görünmeli
+        assert any(l["price"] == 2030.0 and tf.upper() in l["label"] for l in ov["liquidity"])
+        assert any(m["text"] == f"SWP {tf.upper()}" for m in ov["markers"])
+
+
+def test_recep_ready_tp_target_positive_width_and_wait_zone_swp_marker():
+    """
+    1. WAIT_ZONE durumunda SWP oku ve Sweep Ekstremi (SL Ref) çizgisi üretilmeli.
+    2. READY durumunda karşı dış likidite TP bulunduğunda Hedef BSL/SSL çizgisi
+       sıfır genişlikte (start_time == end_time) olmamalı.
+    """
+    htf_1h, bars_5m = _build_mtf_5m_and_htf_for_msb_test()
+    strat = RecepHtfMsbStrategy()
+
+    # 1. WAIT_ZONE kontrolü
+    ctx_wait = StrategyContext(
+        symbol="XAUUSD",
+        timeframe="5m",
+        bars=bars_5m[:61],
+        live_price=bars_5m[60].close,
+        htf_bars={"1h": htf_1h},
+    )
+    dec_wait = strat.evaluate(ctx_wait)
+    assert dec_wait.stage_code == "WAIT_ZONE"
+    ov_wait = strat.build_overlays(ctx_wait, dec_wait)
+    assert any(l["label"] == "Sweep Ekstremi (SL Ref)" and l["end_time"] > l["start_time"] for l in ov_wait["liquidity"])
+    assert any("SWP 1H" in m["text"] for m in ov_wait["markers"])
+
+    # 2. READY durumunda karşı dış SSL (2000.0) [1.2R..3.5R] bandına girsin diye min_target_rr=1.2 ile test
+    ctx_ready = StrategyContext(
+        symbol="XAUUSD",
+        timeframe="5m",
+        bars=bars_5m,
+        live_price=bars_5m[-1].close,
+        htf_bars={"1h": htf_1h},
+        params={"min_target_rr": 1.2, "skip_if_tp_blocked": False},
+    )
+    dec_ready = strat.evaluate(ctx_ready)
+    assert dec_ready.stage_code == "READY"
+    ov_ready = strat.build_overlays(ctx_ready, dec_ready)
+    tp_lines = [l for l in ov_ready["liquidity"] if l["label"].startswith("Hedef SSL")]
+    assert len(tp_lines) == 1
+    assert tp_lines[0]["end_time"] > tp_lines[0]["start_time"]
+
+
+def test_visible_window_trim_drops_offscreen_liquidity_and_syncs_counts():
+    """Görünür pencere öncesinde bitmiş eski sweep çizgileri kırpılmalı ve layers_meta sayacı eşitlenmeli."""
+    from app.backend.engine.chart_overlays import build_strategy_chart_bundle
+
+    bars_1h = _build_htf_series_with_internal_and_sweep(invalidate_after=False)
+    t0 = bars_1h[0].timestamp
+    for k in range(len(bars_1h), 60):
+        bars_1h.append(_bar(k, 2025, 2028, 2023, 2026, tf="1h", step_sec=3600, start=t0))
+
+    strat = RecepHtfMsbStrategy()
+    # Görünür pencere bar 35'ten başlasın -> bar 23'teki sweep tamamen pencere öncesinde!
+    vis_start = int(bars_1h[35].timestamp.timestamp())
+    _, ov = build_strategy_chart_bundle(
+        strat,
+        symbol="XAUUSD",
+        timeframe="1h",
+        bars=bars_1h,
+        visible_start_time=vis_start,
+    )
+    assert ov["liquidity"] == []
+    assert ov["markers"] == []
+    meta_by_key = {m["key"]: m["count"] for m in ov["layers_meta"]}
+    assert meta_by_key["liquidity"] == 0
+    assert meta_by_key["markers"] == 0
+
+
+

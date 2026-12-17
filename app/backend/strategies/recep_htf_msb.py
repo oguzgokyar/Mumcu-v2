@@ -39,6 +39,7 @@ from app.backend.strategies.base import (
 )
 
 HTF_SECONDS: dict[str, int] = {
+    "1m": 60,
     "5m": 300,
     "15m": 900,
     "30m": 1800,
@@ -930,6 +931,23 @@ class RecepHtfMsbStrategy(BaseStrategy):
         p: RecepHtfMsbParams = self.parse_params(params)  # type: ignore[assignment]
         return ["1h", "15m"] if p.htf_mode == "both" else [p.htf_mode]
 
+    def build_overlays(self, ctx: StrategyContext, decision: StrategyDecision) -> dict[str, Any]:
+        """
+        Recep stratejisi hiçbir zaman diliminde veya veri eksikliğinde genel SMC
+        (iç yapılı fraktal) fallback'ine düşmez; yalnızca kendi onaylı dış yapı
+        swing + geçerli sweep / 5M MSB katmanlarını döndürür.
+        """
+        if isinstance(decision.overlays, dict) and decision.overlays.get("layers_meta") is not None:
+            return dict(decision.overlays)
+        p: RecepHtfMsbParams = self.parse_params(ctx.params)  # type: ignore[assignment]
+        out = empty_overlays(self.id)
+        out["layers_meta"] = [
+            make_layer_meta("liquidity", "HTF Sweep", default_visible=True, color="amber", count=0),
+            make_layer_meta("markers", "SWP Oku", default_visible=True, color="emerald", count=0),
+            make_layer_meta("swings", f"Dış Swing ({p.swing_confirm_bars}m)", default_visible=True, color="rose", count=0),
+        ]
+        return out
+
     def evaluate(self, ctx: StrategyContext) -> StrategyDecision:
         p: RecepHtfMsbParams = self.parse_params(ctx.params)  # type: ignore[assignment]
         bars = ctx.bars
@@ -937,6 +955,12 @@ class RecepHtfMsbStrategy(BaseStrategy):
         tf_l = ctx.timeframe.lower()
 
         if n < 40:
+            empty_ov = empty_overlays(self.id)
+            empty_ov["layers_meta"] = [
+                make_layer_meta("liquidity", "HTF Sweep", default_visible=True, color="amber", count=0),
+                make_layer_meta("markers", "SWP Oku", default_visible=True, color="emerald", count=0),
+                make_layer_meta("swings", f"Dış Swing ({p.swing_confirm_bars}m)", default_visible=True, color="rose", count=0),
+            ]
             return StrategyDecision(
                 strategy_id=self.id,
                 strategy_name=self.name,
@@ -946,6 +970,7 @@ class RecepHtfMsbStrategy(BaseStrategy):
                 stage_code="NO_DATA",
                 reason=f"En az 40 kapanmış mum gerekli (mevcut {n})",
                 checklist=[{"step": "Veri Yeterliliği", "ok": False, "detail": f"{n}/40 mum"}],
+                overlays=empty_ov,
             )
 
         atr_list = calculate_atr(bars, period=14)
@@ -953,8 +978,9 @@ class RecepHtfMsbStrategy(BaseStrategy):
         last_bar = bars[-1]
         live = ctx.live_price if ctx.live_price > 0 else last_bar.close
 
-        # Kullanıcı grafiği 1H/15M üst zaman diliminde inceliyorsa o TF'nin dış swing + geçerli sweep'lerini çiz
-        if tf_l in ("15m", "1h"):
+        # 5M dışındaki tüm zaman dilimlerinde (1m, 15m, 30m, 1h, 4h, 1d) gerçek Recep göstergelerini
+        # (4-mum dış swing + geçerli sweep) inceleme görünümü olarak çiz; giriş sinyali yalnızca 5M'de üretilir.
+        if tf_l != "5m":
             ext_sw = detect_external_swings_4bar(bars, confirm_bars=p.swing_confirm_bars)
             raw_swp = detect_valid_htf_sweeps(
                 bars,
@@ -966,17 +992,18 @@ class RecepHtfMsbStrategy(BaseStrategy):
             valid_swp = [s for s in raw_swp if _is_sweep_held_for_display(s, p.sweep_protect_bars)]
             active_swp = [s for s in raw_swp if s.invalidated_at_idx is None]
             overlays = self._compose_htf_inspection_overlays(bars, ext_sw, valid_swp, p)
+            is_phase1_htf = tf_l in ("15m", "1h")
             return StrategyDecision(
                 strategy_id=self.id,
                 strategy_name=self.name,
                 symbol=ctx.symbol,
                 timeframe=ctx.timeframe,
                 setup=Direction.NONE,
-                score=15 if active_swp else 0,
-                stage_code="WAIT_ZONE" if active_swp else "NO_ZONE",
+                score=15 if (is_phase1_htf and active_swp) else 0,
+                stage_code="WAIT_ZONE" if (is_phase1_htf and active_swp) else "NO_ZONE",
                 reason=(
                     f"{tf_l.upper()} inceleme görünümü: {len(ext_sw)} dış swing, {len(valid_swp)} geçerli sweep "
-                    f"({len(active_swp)} aktif · girişler 5M grafiğinde tetiklenir)"
+                    f"({len(active_swp)} aktif · girişler 1H/15M Sweep → 5M MSB ile tetiklenir)"
                 ),
                 atr14=atr_now,
                 bar_time=last_bar.timestamp,
@@ -992,21 +1019,17 @@ class RecepHtfMsbStrategy(BaseStrategy):
                 overlays=overlays,
             )
 
-        if tf_l != "5m":
-            return StrategyDecision(
-                strategy_id=self.id,
-                strategy_name=self.name,
-                symbol=ctx.symbol,
-                timeframe=ctx.timeframe,
-                score=0,
-                stage_code="NO_DATA",
-                reason=f"Bu strateji 5m yürütme zaman diliminde çalışır (seçili: {ctx.timeframe})",
-                atr14=atr_now,
-                bar_time=last_bar.timestamp,
-                checklist=[{"step": "5M Zaman Dilimi", "ok": False, "detail": f"Mevcut: {ctx.timeframe}"}],
-            )
-
         if not ctx.htf_bars:
+            ext_sw_5m = detect_external_swings_4bar(bars, confirm_bars=p.swing_confirm_bars)
+            raw_swp_5m = detect_valid_htf_sweeps(
+                bars,
+                ext_sw_5m,
+                "5m",
+                max_lookback=p.sweep_lookback_bars,
+                max_cluster_bars=p.max_sweep_cluster_bars,
+            )
+            valid_swp_5m = [s for s in raw_swp_5m if _is_sweep_held_for_display(s, p.sweep_protect_bars)]
+            overlays = self._compose_htf_inspection_overlays(bars, ext_sw_5m, valid_swp_5m, p)
             return StrategyDecision(
                 strategy_id=self.id,
                 strategy_name=self.name,
@@ -1018,6 +1041,7 @@ class RecepHtfMsbStrategy(BaseStrategy):
                 atr14=atr_now,
                 bar_time=last_bar.timestamp,
                 checklist=[{"step": "1H/15M HTF Verisi", "ok": False, "detail": "HTF verisi sağlanmadı"}],
+                overlays=overlays,
             )
 
         merged_sweeps, ext_pools, by_tf = _prepare_htf_pools(ctx.htf_bars, p)
@@ -1445,12 +1469,14 @@ class RecepHtfMsbStrategy(BaseStrategy):
                 }
             )
             if st.tp_target_time is not None:
+                tp_start = max(first_5m_t, int(st.tp_target_time.timestamp()))
+                tp_end = max(last_5m_t + 300 * 8, tp_start + 300 * 8)
                 out["liquidity"].append(
                     {
                         "kind": "liquidity",
                         "direction": "neutral",
-                        "start_time": msb_t,
-                        "end_time": last_5m_t,
+                        "start_time": tp_start,
+                        "end_time": tp_end,
                         "price": round(float(st.tp_price), 6),
                         "swept": False,
                         "label": f"Hedef {st.tp_kind} ({st.tp_rr:.1f}R)",
@@ -1503,7 +1529,7 @@ class RecepHtfMsbStrategy(BaseStrategy):
                     "kind": "liquidity",
                     "direction": dir_str,
                     "start_time": swept_t,
-                    "end_time": ext_t,
+                    "end_time": max(ext_t, swept_t + 300),
                     "price": round(float(w_swp.swept_level), 6),
                     "swept": True,
                     "label": f"{w_swp.htf.upper()} {'SSL' if w_swp.direction == 'BULL' else 'BSL'} Sweep",
@@ -1513,18 +1539,42 @@ class RecepHtfMsbStrategy(BaseStrategy):
                     "line_width": 1.5,
                 }
             )
+            out["liquidity"].append(
+                {
+                    "kind": "liquidity",
+                    "direction": dir_str,
+                    "start_time": ext_t,
+                    "end_time": max(last_5m_t, ext_t + 300),
+                    "price": round(float(w_swp.sweep_extreme), 6),
+                    "swept": False,
+                    "label": "Sweep Ekstremi (SL Ref)",
+                    "role": "primary",
+                    "color": "#d946ef",
+                    "line_style": "solid",
+                    "line_width": 1.3,
+                }
+            )
             out["bos_choch"].append(
                 {
                     "kind": "choch",
                     "direction": dir_str,
                     "start_time": int(w_msb.timestamp.timestamp()),
-                    "end_time": last_5m_t,
+                    "end_time": max(last_5m_t, int(w_msb.timestamp.timestamp()) + 300),
                     "price": round(float(w_msb.price), 6),
                     "label": "5M MSB Hedef",
                     "role": "primary",
                     "color": "#38bdf8",
                     "line_style": "dashed",
                     "line_width": 1.5,
+                }
+            )
+            out["markers"].append(
+                {
+                    "time": ext_t,
+                    "position": "belowBar" if w_swp.direction == "BULL" else "aboveBar",
+                    "shape": "arrowUp" if w_swp.direction == "BULL" else "arrowDown",
+                    "color": "#f59e0b",
+                    "text": f"SWP {w_swp.htf.upper()}",
                 }
             )
             out["suppress_setup_zone_box"] = True

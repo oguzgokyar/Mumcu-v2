@@ -16,6 +16,7 @@ from app.backend.api.routers._shared import _ctx
 from app.backend.common.instruments import normalize_symbol
 from app.backend.common.types import BacktestRequest
 from app.backend.engine.chart_overlays import (
+    _bisect_bar_index,
     build_strategy_chart_bundle,
     load_htf_bars_for_strategies,
 )
@@ -245,6 +246,7 @@ async def backtest_bars_window(
     strategy_id: str | None = Query(default=None),
     run_id: str | None = Query(default=None),
     entry_time: int | None = Query(default=None),
+    exit_time: int | None = Query(default=None),
 ) -> dict[str, Any]:
     ctx = _ctx(request)
     norm = normalize_symbol(symbol)
@@ -252,21 +254,48 @@ async def backtest_bars_window(
     tf_sec = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400}.get(
         tf, 3600
     )
-    half = timedelta(seconds=tf_sec * span_bars)
-    ma_pad = timedelta(seconds=tf_sec * 220)
-    center_dt = datetime.fromtimestamp(center_time, tz=timezone.utc)
+    anchor_start = entry_time or center_time
+    anchor_end = max(anchor_start, exit_time or center_time)
+    bars_before = max(60, min(160, span_bars // 2))
+    bars_after = max(45, min(120, span_bars // 2))
+    warmup_bars = 240
+    cal_mult = 6 if tf_sec <= 14400 else 2
+    cal_pad = timedelta(days=6)
+    start_dt = (
+        datetime.fromtimestamp(anchor_start, tz=timezone.utc)
+        - timedelta(seconds=tf_sec * (bars_before + warmup_bars) * cal_mult)
+        - cal_pad
+    )
+    end_dt = min(
+        datetime.now(timezone.utc),
+        datetime.fromtimestamp(anchor_end, tz=timezone.utc)
+        + timedelta(seconds=tf_sec * bars_after * cal_mult)
+        + cal_pad,
+    )
     align_mode = "utc" if candle_align == "utc" else "ny_close"
-    bars_padded, _ = await ctx.router.archive.load_bars(
+    bars_raw, _ = await ctx.router.archive.load_bars(
         symbol=norm,
         timeframe=tf,
-        start_date=center_dt - half - ma_pad,
-        end_date=center_dt + half,
+        start_date=start_dt,
+        end_date=end_dt,
         auto_sync=False,
         stitch_live=True,
         session_align=align_mode,
     )
-    win_start = center_dt - half
-    bars = [b for b in bars_padded if b.timestamp >= win_start]
+    if bars_raw:
+        e_idx = _bisect_bar_index(bars_raw, anchor_start)
+        x_idx = max(e_idx, _bisect_bar_index(bars_raw, anchor_end))
+        eval_start_idx = max(0, e_idx - bars_before - warmup_bars)
+        vis_start_idx = max(0, e_idx - bars_before)
+        vis_end_idx = min(len(bars_raw), x_idx + bars_after + 1)
+        # Çok uzun işlemlerde giriş mumu daima görünür kalsın (en fazla 2000 görünür mum)
+        if (vis_end_idx - vis_start_idx) > 2000:
+            vis_end_idx = min(len(bars_raw), vis_start_idx + 2000)
+        bars_padded = bars_raw[eval_start_idx:vis_end_idx]
+        bars = bars_raw[vis_start_idx:vis_end_idx]
+    else:
+        bars_padded = []
+        bars = []
     min_t = int(bars[0].timestamp.timestamp()) if bars else None
 
     # Canlı Kokpit ile birebir aynı tek kaynaklı overlay hattı (build_strategy_chart_bundle)
@@ -287,8 +316,9 @@ async def backtest_bars_window(
             symbol=norm,
             strategies_with_params=[(strat, eff_params)],
             is_live=False,
-            anchor_start_epoch=int(bars[0].timestamp.timestamp()) if bars else None,
-            anchor_end_epoch=entry_time or (int(bars[-1].timestamp.timestamp()) if bars else None),
+            anchor_start_epoch=anchor_start,
+            anchor_end_epoch=entry_time or anchor_end,
+            ltf_timeframe=tf,
         )
         _, overlays = await asyncio.to_thread(
             build_strategy_chart_bundle,
