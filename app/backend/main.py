@@ -59,6 +59,7 @@ def create_app(
                     pass
             if bg_enabled:
                 await ctx.router.stop_ws()
+            await ctx.bridge.aclose()
             await ctx.router.aclose()
 
     app = FastAPI(

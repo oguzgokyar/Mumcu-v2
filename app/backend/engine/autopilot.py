@@ -33,6 +33,7 @@ from app.backend.engine.decision_chain import (
     build_signal_from_decision,
     evaluate_signal_lifecycle,
 )
+from app.backend.engine.device_gateway import DeviceGatewayBridge
 from app.backend.engine.scanner import MultiAssetScanner
 from app.backend.engine.settings_service import StrategySettingsService
 from app.backend.engine.shields import (
@@ -59,6 +60,7 @@ class PaperAutopilotEngine:
         news_guard: NewsGuard | None = None,
         settings: StrategySettingsService | None = None,
         on_event: EventHook | None = None,
+        bridge: DeviceGatewayBridge | None = None,
     ) -> None:
         self.db = db
         self.router = router
@@ -68,6 +70,7 @@ class PaperAutopilotEngine:
         self.news_guard = news_guard or NewsGuard()
         self.settings = settings or StrategySettingsService(db=db, registry=registry, news_guard=self.news_guard)
         self.on_event = on_event
+        self.bridge = bridge
 
         self._exit_lock = threading.Lock()
         self._cycle_lock = asyncio.Lock()
@@ -266,6 +269,7 @@ class PaperAutopilotEngine:
             "scan_interval_sec": cfg.scan_interval_sec,
             "enabled_strategies": cfg.enabled_strategies,
             "shields": shield_cfg.model_dump(),
+            "bridge": self.bridge.get_status() if self.bridge is not None else None,
             "timestamp": now.isoformat(),
         }
 
@@ -320,6 +324,8 @@ class PaperAutopilotEngine:
             details={"exit_price": price, "pnl": closed.pnl, "reason": reason},
         )
         self._emit("positions_tick", {"action": "closed", "trade": closed.model_dump(mode="json")})
+        if self.bridge is not None:
+            self.bridge.schedule_close_position(closed, reason=reason)
         return closed
 
     def manage_symbol_on_tick(self, symbol: str, price: float) -> list[TradeRecord]:
@@ -406,6 +412,8 @@ class PaperAutopilotEngine:
             details={"sl": trade.stop_loss, "tp": trade.take_profit, "lot": trade.lot_size},
         )
         self._emit("positions_tick", {"action": "opened", "trade": trade.model_dump(mode="json")})
+        if self.bridge is not None:
+            self.bridge.schedule_open_order(trade, source=source)
         return trade
 
     # ---------- Sweep Active Signals ----------
@@ -757,6 +765,11 @@ class PaperAutopilotEngine:
         cfg = self.get_autopilot_config()
         cfg.enabled = False
         self.save_autopilot_config(cfg)
+        if self.bridge is not None and self.bridge.get_config().is_active:
+            try:
+                await self.bridge.set_kill_switch(active=True, scope="client")
+            except Exception:
+                pass
         self._audit("RISK", "PANIC_CLOSE", f"Acil kapatma: {len(closed)} pozisyon kapatıldı, otopilot durduruldu", severity="WARNING")
         return {"ok": True, "closed_count": len(closed), "closed": closed}
 

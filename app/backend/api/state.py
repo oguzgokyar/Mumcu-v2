@@ -10,6 +10,7 @@ from app.backend.common.types import Tick
 from app.backend.engine.autopilot import PaperAutopilotEngine
 from app.backend.engine.backtest import BacktestEngine
 from app.backend.engine.data_hydrator import SymbolDataHydrator
+from app.backend.engine.device_gateway import DeviceGatewayBridge
 from app.backend.engine.scanner import MultiAssetScanner
 from app.backend.engine.settings_service import StrategySettingsService
 from app.backend.engine.shields import NewsGuard
@@ -31,6 +32,7 @@ class AppContext:
     news_guard: NewsGuard
     settings: StrategySettingsService
     autopilot: PaperAutopilotEngine
+    bridge: DeviceGatewayBridge
     backtest: BacktestEngine
     hydrator: SymbolDataHydrator
     updater: SystemUpdateService
@@ -63,6 +65,7 @@ def build_app_context(
     async def on_ap_event(event: str, payload: dict) -> None:
         await ws_hub.broadcast(event, payload)
 
+    bridge = DeviceGatewayBridge(db=database, on_event=on_ap_event)
     autopilot = PaperAutopilotEngine(
         db=database,
         router=router,
@@ -72,6 +75,7 @@ def build_app_context(
         news_guard=news_guard,
         settings=settings,
         on_event=on_ap_event,
+        bridge=bridge,
     )
     ap_holder["ap"] = autopilot
     backtest = BacktestEngine(
@@ -106,6 +110,7 @@ def build_app_context(
         news_guard=news_guard,
         settings=settings,
         autopilot=autopilot,
+        bridge=bridge,
         backtest=backtest,
         hydrator=hydrator,
         updater=updater,
