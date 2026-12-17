@@ -11,6 +11,7 @@ from app.backend.engine.autopilot import PaperAutopilotEngine
 from app.backend.engine.backtest import BacktestEngine
 from app.backend.engine.data_hydrator import SymbolDataHydrator
 from app.backend.engine.device_gateway import DeviceGatewayBridge
+from app.backend.engine.notes_store import StrategyNotesStore
 from app.backend.engine.scanner import MultiAssetScanner
 from app.backend.engine.settings_service import StrategySettingsService
 from app.backend.engine.shields import NewsGuard
@@ -36,6 +37,7 @@ class AppContext:
     backtest: BacktestEngine
     hydrator: SymbolDataHydrator
     updater: SystemUpdateService
+    notes: StrategyNotesStore
 
 
 def build_app_context(
@@ -98,6 +100,7 @@ def build_app_context(
         db=database,
         registry=registry,
     )
+    notes = StrategyNotesStore(clock=clk)
 
     return AppContext(
         clock=clk,
@@ -114,4 +117,5 @@ def build_app_context(
         backtest=backtest,
         hydrator=hydrator,
         updater=updater,
+        notes=notes,
     )

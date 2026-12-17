@@ -30,7 +30,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SMC_HISTORICAL_DIR=/app/data/historical \
     SMC_CALENDAR_PARQUET=/app/data/historical/economic_calendar_4y.parquet \
     SMC_HOLIDAYS_CACHE=/app/data/historical/market_holidays_cache.json \
-    SMC_CUSTOM_STRATEGIES_DIR=/app/data/custom_strategies
+    SMC_CUSTOM_STRATEGIES_DIR=/app/data/custom_strategies \
+    SMC_NOTES_DIR=/app/data/notlar
 
 # Coolify / CI build argümanları (çalışan sürüm kimliği için)
 ARG SOURCE_COMMIT=""
@@ -60,8 +61,9 @@ RUN pip install --no-cache-dir --upgrade pip \
 # 4 yıllık statik tarihsel arşivi koddan ÖNCE tohum dizinine kopyala (layer cache)
 COPY data/historical ./seed_data/historical
 
-# Konfigürasyon ve backend kaynak kodu
+# Konfigürasyon, başlangıç notları ve backend kaynak kodu
 COPY config ./config
+COPY notlar ./seed_data/notlar
 COPY app/__init__.py ./app/__init__.py
 COPY app/backend ./app/backend
 
@@ -74,7 +76,7 @@ RUN sed -i 's/\r$//' /app/docker-entrypoint.sh \
     && chmod +x /app/docker-entrypoint.sh
 
 # Kalıcı veri klasörünü hazırla (Coolify Persistent Storage buraya bağlanır)
-RUN mkdir -p /app/data/historical /app/data/uploads /app/data/custom_strategies /app/data/backups
+RUN mkdir -p /app/data/historical /app/data/uploads /app/data/custom_strategies /app/data/backups /app/data/notlar
 
 VOLUME ["/app/data"]
 

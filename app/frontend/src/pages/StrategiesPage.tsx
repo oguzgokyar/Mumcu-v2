@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Code2,
+  FileText,
   Layers,
   Plus,
   RefreshCw,
@@ -14,6 +15,7 @@ import {
 import { DynamicParamsForm } from '../components/DynamicParamsForm';
 import { CustomStrategyModal } from './strategies/CustomStrategyModal';
 import { GlobalSettingsTab } from './strategies/GlobalSettingsTab';
+import { StrategyNotesTab } from './strategies/StrategyNotesTab';
 import { api } from '../services/api';
 import type { GlobalSettings, OperationsSummary, StrategyMeta, StrategyRiskConfig } from '../types';
 
@@ -38,9 +40,10 @@ const SCAN_INTERVALS = [
 interface Props {
   strategies: StrategyMeta[];
   globalSettings: GlobalSettings | null;
-  initialSubTab?: 'catalog' | 'global';
+  initialSubTab?: 'catalog' | 'notes' | 'global';
   initialSelectedStrategyId?: string;
-  onRouteChange?: (subTab: 'catalog' | 'global', selectedId?: string) => void;
+  initialSelectedNoteId?: string;
+  onRouteChange?: (subTab: 'catalog' | 'notes' | 'global', selectedId?: string) => void;
   onRefreshAll: () => Promise<void>;
   onGlobalUpdated: (settings: GlobalSettings, summary?: OperationsSummary) => void;
 }
@@ -50,11 +53,13 @@ export const StrategiesPage: React.FC<Props> = ({
   globalSettings,
   initialSubTab = 'catalog',
   initialSelectedStrategyId,
+  initialSelectedNoteId,
   onRouteChange,
   onRefreshAll,
   onGlobalUpdated,
 }) => {
-  const [subTab, setSubTab] = useState<'catalog' | 'global'>(initialSubTab);
+  const [subTab, setSubTab] = useState<'catalog' | 'notes' | 'global'>(initialSubTab);
+  const [notesCount, setNotesCount] = useState<number | null>(null);
   const [selectedId, setSelectedId] = useState<string>(
     initialSelectedStrategyId || strategies[0]?.id || ''
   );
@@ -121,6 +126,10 @@ export const StrategiesPage: React.FC<Props> = ({
     api
       .getStrategyTemplates()
       .then((r) => setTemplates(r.templates))
+      .catch(() => {});
+    api
+      .getNotes()
+      .then((r) => setNotesCount(r.count))
       .catch(() => {});
   }, []);
 
@@ -296,6 +305,19 @@ export const StrategiesPage: React.FC<Props> = ({
             >
               <Layers className="h-3.5 w-3.5" />
               Stratejiler ({activeCount}/{strategies.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSubTab('notes');
+                onRouteChange?.('notes', initialSelectedNoteId);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                subTab === 'notes' ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <FileText className="h-3.5 w-3.5" />
+              Notlar{notesCount !== null ? ` (${notesCount})` : ''}
             </button>
             <button
               type="button"
@@ -686,7 +708,17 @@ export const StrategiesPage: React.FC<Props> = ({
         </div>
       )}
 
-      {/* ALT SEKME 2: OTOPİLOT TARAMA PERİYODU, GLOBAL VARSAYILANLAR VE KALKANLAR */}
+      {/* ALT SEKME 2: NOTLAR (notlar/*.md — Özel Kategoriler & Etiketleme) */}
+      {subTab === 'notes' && (
+        <StrategyNotesTab
+          initialNoteId={initialSelectedNoteId}
+          onNoteSelect={(noteId) => onRouteChange?.('notes', noteId)}
+          onCountChange={setNotesCount}
+          onFlash={flash}
+        />
+      )}
+
+      {/* ALT SEKME 3: OTOPİLOT TARAMA PERİYODU, GLOBAL VARSAYILANLAR VE KALKANLAR */}
       {subTab === 'global' && globalDraft && (
         <GlobalSettingsTab
           globalDraft={globalDraft}

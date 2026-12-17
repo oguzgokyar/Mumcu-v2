@@ -330,7 +330,20 @@ export const ChartCanvas: React.FC<Props> = ({
     // Markerlar: Strateji özel marker'ları (SWEEP, RSI2) + isteğe bağlı Swings (yoğunluk moduna göre)
     const markers: SeriesMarker<Time>[] = [];
     const markerCap = density === 'focus' ? 8 : density === 'balanced' ? 14 : 24;
-    const swingCap = density === 'focus' ? 0 : density === 'balanced' ? 12 : 24;
+    const swingsPrimaryByStrategy = Boolean(
+      overlays?.layers_meta?.some((m) => m.key === 'swings' && m.default_visible)
+    );
+    const swingCap = swingsPrimaryByStrategy
+      ? density === 'focus'
+        ? 12
+        : density === 'balanced'
+          ? 24
+          : 40
+      : density === 'focus'
+        ? 0
+        : density === 'balanced'
+          ? 12
+          : 24;
     if (!cleanChart && overlays && layers.markers !== false && overlays.markers?.length) {
       for (const mk of overlays.markers.slice(-markerCap)) {
         markers.push({
@@ -348,7 +361,9 @@ export const ChartCanvas: React.FC<Props> = ({
           time: sw.time as Time,
           position: sw.direction === 'high' ? 'aboveBar' : 'belowBar',
           shape: 'circle',
-          color: sw.direction === 'high' ? 'rgba(244, 63, 94, 0.8)' : 'rgba(16, 185, 129, 0.8)',
+          color:
+            sw.color ??
+            (sw.direction === 'high' ? 'rgba(244, 63, 94, 0.85)' : 'rgba(16, 185, 129, 0.85)'),
           text: sw.label,
         });
       }

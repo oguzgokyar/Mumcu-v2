@@ -95,11 +95,24 @@ def filter_closed_htf_bars(
     return filtered
 
 
+def _strategy_required_htf(
+    strat: BaseStrategy,
+    params: dict[str, Any],
+    ltf_timeframe: str | None = None,
+) -> list[str]:
+    """Özel (1 parametreli) ve yerleşik (ltf_timeframe destekli) stratejilerle uyumlu HTF sorgusu."""
+    try:
+        return list(strat.required_htf_timeframes(params, ltf_timeframe=ltf_timeframe))
+    except TypeError:
+        return list(strat.required_htf_timeframes(params))
+
+
 async def load_htf_bars_for_strategies(
     router: "MarketDataRouter",
     *,
     symbol: str,
     strategies_with_params: list[tuple[BaseStrategy, dict[str, Any]]],
+    ltf_timeframe: str | None = None,
     is_live: bool = True,
     anchor_start_epoch: int | None = None,
     anchor_end_epoch: int | None = None,
@@ -111,7 +124,7 @@ async def load_htf_bars_for_strategies(
     """
     needed: set[str] = set()
     for strat, s_params in strategies_with_params:
-        for htf in strat.required_htf_timeframes(s_params):
+        for htf in _strategy_required_htf(strat, s_params, ltf_timeframe=ltf_timeframe):
             htf_l = str(htf).lower()
             if htf_l in TF_SECONDS:
                 needed.add(htf_l)
@@ -121,22 +134,24 @@ async def load_htf_bars_for_strategies(
 
     async def _fetch_one(htf_l: str) -> tuple[str, list[OHLCVBar]]:
         htf_sec = TF_SECONDS[htf_l]
+        target_bars = max(
+            min_bars,
+            650 if htf_l == "15m" else 450 if htf_l == "1h" else 300,
+        )
         if is_live:
             bars, _ = await router.get_bars(
                 symbol,
                 timeframe=htf_l,
-                limit=max(min_bars, 280),
+                limit=min(target_bars, 500),
                 closed_only=True,
                 cache_ttl_seconds=10.0,
             )
-            if len(bars) < min_bars and router.archive.get_status(symbol)["ready"]:
+            if len(bars) < target_bars:
                 try:
-                    arch_bars, _ = await router.archive.load_bars(
+                    arch_bars = await router.archive.load_recent_bars(
                         symbol,
                         timeframe=htf_l,
-                        years=1,
-                        auto_sync=False,
-                        stitch_live=False,
+                        count=target_bars,
                     )
                     if arch_bars:
                         first_live_ts = bars[0].timestamp if bars else None
@@ -145,7 +160,7 @@ async def load_htf_bars_for_strategies(
                             for b in arch_bars
                             if first_live_ts is None or b.timestamp < first_live_ts
                         ]
-                        bars = _merge_sorted_bars([prefix, bars])[-320:]
+                        bars = _merge_sorted_bars([prefix, bars])[-target_bars:]
                 except Exception:
                     pass
             return htf_l, closed_only_bars(bars)
@@ -153,7 +168,11 @@ async def load_htf_bars_for_strategies(
         now_dt = datetime.now(timezone.utc)
         end_ep = anchor_end_epoch or int(now_dt.timestamp())
         start_ep = anchor_start_epoch or end_ep
-        q_start = datetime.fromtimestamp(start_ep, tz=timezone.utc) - timedelta(seconds=htf_sec * 260) - timedelta(days=10)
+        q_start = (
+            datetime.fromtimestamp(start_ep, tz=timezone.utc)
+            - timedelta(seconds=htf_sec * target_bars)
+            - timedelta(days=10)
+        )
         q_end = min(
             now_dt,
             datetime.fromtimestamp(end_ep, tz=timezone.utc) + timedelta(seconds=htf_sec * 16),
@@ -431,6 +450,7 @@ async def build_cockpit_multi_decisions(
             router,
             symbol=symbol,
             strategies_with_params=strats_params,
+            ltf_timeframe=timeframe,
             is_live=is_live,
             anchor_start_epoch=anchor_start,
             anchor_end_epoch=anchor_end,

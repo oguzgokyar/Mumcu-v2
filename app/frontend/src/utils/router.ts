@@ -21,8 +21,9 @@ export interface AppRouteState {
   // Çoklu Tarayıcı
   scannerTf?: string;
   // Stratejiler
-  strategiesSubTab?: 'catalog' | 'global';
+  strategiesSubTab?: 'catalog' | 'notes' | 'global';
   selectedCatalogStrategyId?: string;
+  selectedNoteId?: string;
   // Otopilot
   autopilotSubTab?: 'closed' | 'events';
   // Backtest
@@ -122,14 +123,27 @@ export function parseLocationRoute(
     };
   }
 
-  // /strategies veya /strategies/global
+  // /strategies, /strategies/notes veya /strategies/global
   if (root === 'strategies') {
     const sub = (parts[1] || '').toLowerCase();
+    if (sub === 'notes') {
+      return {
+        tab: 'strategies',
+        strategiesSubTab: 'notes',
+        selectedNoteId: decodePart(parts[2]) || q.get('note') || undefined,
+      };
+    }
+    if (sub === 'global') {
+      return {
+        tab: 'strategies',
+        strategiesSubTab: 'global',
+      };
+    }
     return {
       tab: 'strategies',
-      strategiesSubTab: sub === 'global' ? 'global' : 'catalog',
+      strategiesSubTab: 'catalog',
       selectedCatalogStrategyId:
-        (sub && sub !== 'global' ? decodePart(parts[1]) : undefined) || q.get('id') || undefined,
+        (sub ? decodePart(parts[1]) : undefined) || q.get('id') || undefined,
     };
   }
 
@@ -263,11 +277,14 @@ export function buildAutopilotUrl(subTab: 'closed' | 'events' = 'closed'): strin
 }
 
 export function buildStrategiesUrl(
-  subTab: 'catalog' | 'global' = 'catalog',
-  strategyId?: string | null
+  subTab: 'catalog' | 'notes' | 'global' = 'catalog',
+  refId?: string | null
 ): string {
   if (subTab === 'global') return '/strategies/global';
-  if (strategyId) return `/strategies?id=${encodeURIComponent(strategyId)}`;
+  if (subTab === 'notes') {
+    return refId ? `/strategies/notes?note=${encodeURIComponent(refId)}` : '/strategies/notes';
+  }
+  if (refId) return `/strategies?id=${encodeURIComponent(refId)}`;
   return '/strategies';
 }
 

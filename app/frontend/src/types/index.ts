@@ -171,6 +171,7 @@ export interface SmcOverlays {
     price: number;
     direction: 'high' | 'low';
     label: string;
+    color?: string;
   }>;
   liquidity: Array<{
     start_time: number;
@@ -823,4 +824,59 @@ export interface SignalsCockpitResponse {
   open_positions: TradeItem[];
   audit_timeline: AuditEvent[];
   timestamp: string;
+}
+
+export interface StrategyNote {
+  id: string;
+  title: string;
+  content: string;
+  file_name: string;
+  relative_path: string;
+  category: string;
+  tags: string[];
+  pinned: boolean;
+  created_at: string;
+  updated_at: string;
+  preview: string;
+}
+
+export interface NoteCategoryInfo {
+  name: string;
+  slug: string;
+  count: number;
+  is_default: boolean;
+}
+
+export interface NoteTagInfo {
+  name: string;
+  count: number;
+}
+
+export interface NotesListResponse {
+  notes: StrategyNote[];
+  count: number;
+  categories: NoteCategoryInfo[];
+  tags: NoteTagInfo[];
+  notes_dir: string;
+}
+
+export interface NoteMutationResponse extends NotesListResponse {
+  note: StrategyNote;
+}
+
+export interface NoteDeleteResponse extends NotesListResponse {
+  ok: boolean;
+  deleted: StrategyNote;
+}
+
+export interface NoteCategoryCreateResponse {
+  category: NoteCategoryInfo;
+  categories: NoteCategoryInfo[];
+}
+
+export interface NoteCategoryDeleteResponse extends NotesListResponse {
+  ok: boolean;
+  deleted: string;
+  slug: string;
+  moved_notes: number;
 }

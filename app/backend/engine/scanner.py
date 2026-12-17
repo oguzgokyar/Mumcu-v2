@@ -59,6 +59,7 @@ class MultiAssetScanner:
                 self.router,
                 symbol=norm,
                 strategies_with_params=strats_params,
+                ltf_timeframe=timeframe,
                 is_live=True,
             ),
         )
@@ -197,7 +198,10 @@ class MultiAssetScanner:
         tp_r_multiple: float = 2.0,
     ) -> tuple[dict[str, Any], list[StrategyDecision]]:
         """Her stratejiyi kendi varsayılan zaman diliminde tarayıp tek matriste birleştirir."""
-        ordered_sids = [sid for sid in strategy_timeframes if self.registry.get(sid) is not None]
+        reg = getattr(self, "registry", None)
+        ordered_sids = [
+            sid for sid in strategy_timeframes if reg is None or reg.get(sid) is not None
+        ]
         if not ordered_sids:
             return await self.scan_matrix(
                 symbols=symbols,

@@ -10,6 +10,11 @@ import type {
   InstrumentItem,
   LiveViewResponse,
   NewsCalendarStatus,
+  NoteCategoryCreateResponse,
+  NoteCategoryDeleteResponse,
+  NoteDeleteResponse,
+  NoteMutationResponse,
+  NotesListResponse,
   OperationsSummary,
   ScannerSnapshot,
   SettingsExportBundle,
@@ -362,5 +367,61 @@ export const api = {
     request<{ ok: boolean; updated_keys: string[]; ignored_keys: string[] }>('/system/settings/import', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  // Strateji Notları (notlar/*.md — özel kategoriler ve etiketleme)
+  getNotes: (params?: {
+    category?: string;
+    tags?: string[];
+    q?: string;
+    pinned_only?: boolean;
+    sort_by?: 'updated_at' | 'created_at' | 'title';
+  }) => {
+    const q = new URLSearchParams();
+    if (params?.category && params.category !== 'ALL') q.set('category', params.category);
+    if (params?.tags?.length) {
+      for (const t of params.tags) q.append('tag', t);
+    }
+    if (params?.q) q.set('q', params.q);
+    if (params?.pinned_only) q.set('pinned_only', 'true');
+    if (params?.sort_by) q.set('sort_by', params.sort_by);
+    const qs = q.toString();
+    return request<NotesListResponse>(`/notes${qs ? `?${qs}` : ''}`);
+  },
+  createNote: (payload: {
+    title: string;
+    content: string;
+    category?: string;
+    tags?: string[];
+    pinned?: boolean;
+  }) =>
+    request<NoteMutationResponse>('/notes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateNote: (
+    noteId: string,
+    payload: {
+      title: string;
+      content: string;
+      category?: string;
+      tags?: string[];
+      pinned?: boolean;
+    }
+  ) =>
+    request<NoteMutationResponse>(`/notes/${encodeURIComponent(noteId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteNote: (noteId: string) =>
+    request<NoteDeleteResponse>(`/notes/${encodeURIComponent(noteId)}`, { method: 'DELETE' }),
+  createNoteCategory: (name: string) =>
+    request<NoteCategoryCreateResponse>('/notes/categories', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+  deleteNoteCategory: (name: string) =>
+    request<NoteCategoryDeleteResponse>(`/notes/categories/${encodeURIComponent(name)}`, {
+      method: 'DELETE',
     }),
 };

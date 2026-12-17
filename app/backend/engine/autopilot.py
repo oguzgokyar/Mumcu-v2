@@ -462,60 +462,16 @@ class PaperAutopilotEngine:
             # 1. Çoklu sembol × çoklu strateji taraması (devre kesici taramayı ASLA durdurmaz)
             eff_params = self.get_strategy_params()
             if cfg.scan_timeframe_mode == "strategy_recommended" and len(strategy_ids) > 0:
-                tf_groups: dict[str, list[str]] = {}
-                for sid in strategy_ids:
-                    tf_key = self.settings.get_effective_timeframe(sid)
-                    tf_groups.setdefault(tf_key, []).append(sid)
-
-                if len(tf_groups) == 1:
-                    only_tf, only_sids = next(iter(tf_groups.items()))
-                    snapshot, decisions = await self.scanner.scan_matrix(
-                        symbols=watchlist,
-                        strategy_ids=only_sids,
-                        timeframe=only_tf,
-                        strategy_params=eff_params,
-                        tp_r_multiple=cfg.tp_r_multiple,
-                    )
-                else:
-                    # Her strateji grubunu kendi önerilen zaman diliminde tara ve tek matriste birleştir
-                    decisions = []
-                    merged_rows: dict[str, dict[str, Any]] = {}
-                    merged_strats: list[dict[str, Any]] = []
-                    for tf_key, grp_sids in tf_groups.items():
-                        sub_snap, sub_decs = await self.scanner.scan_matrix(
-                            symbols=watchlist,
-                            strategy_ids=grp_sids,
-                            timeframe=tf_key,
-                            strategy_params=eff_params,
-                            tp_r_multiple=cfg.tp_r_multiple,
-                        )
-                        decisions.extend(sub_decs)
-                        merged_strats.extend(sub_snap.get("strategies") or [])
-                        for r in sub_snap.get("rows") or []:
-                            sym = r["symbol"]
-                            if sym not in merged_rows:
-                                merged_rows[sym] = {**r, "cells": dict(r.get("cells") or {})}
-                            else:
-                                merged_rows[sym]["cells"].update(r.get("cells") or {})
-                                merged_rows[sym]["best_score"] = max(
-                                    merged_rows[sym]["best_score"], r["best_score"]
-                                )
-                                merged_rows[sym]["has_signal"] = (
-                                    merged_rows[sym]["has_signal"] or r["has_signal"]
-                                )
-                    rows_out = sorted(
-                        merged_rows.values(),
-                        key=lambda x: (1 if x["has_signal"] else 0, x["best_score"]),
-                        reverse=True,
-                    )
-                    snapshot = {
-                        "updated_at": now.isoformat(),
-                        "timeframe": "auto",
-                        "strategies": merged_strats,
-                        "rows": rows_out,
-                        "signals_count": sum(1 for d in decisions if d.setup in (Direction.BUY, Direction.SELL)),
-                    }
-                    self.scanner.last_snapshot = snapshot
+                strategy_tfs = {
+                    sid: self.settings.get_effective_timeframe(sid)
+                    for sid in strategy_ids
+                }
+                snapshot, decisions = await self.scanner.scan_matrix_multi_tf(
+                    symbols=watchlist,
+                    strategy_timeframes=strategy_tfs,
+                    strategy_params=eff_params,
+                    tp_r_multiple=cfg.tp_r_multiple,
+                )
             else:
                 snapshot, decisions = await self.scanner.scan_matrix(
                     symbols=watchlist,

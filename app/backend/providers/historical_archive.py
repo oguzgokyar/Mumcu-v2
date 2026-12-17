@@ -16,7 +16,9 @@ import io
 import logging
 import os
 import re
+import threading
 import zipfile
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -97,6 +99,53 @@ RESAMPLE_RULE_MAP: dict[str, str] = {
     "4h": "4h",
     "1d": "1D",
 }
+
+_TF_SECONDS_ARCHIVE: dict[str, int] = {
+    "1m": 60,
+    "5m": 300,
+    "15m": 900,
+    "30m": 1800,
+    "1h": 3600,
+    "4h": 14400,
+    "1d": 86400,
+}
+
+
+def _df_to_ohlcv_bars(df: pd.DataFrame, symbol: str, tf: str) -> list[OHLCVBar]:
+    if len(df) == 0:
+        return []
+    return [
+        OHLCVBar(
+            symbol=symbol,
+            timeframe=tf,
+            timestamp=ts.to_pydatetime(),
+            open=float(o),
+            high=float(h),
+            low=float(l),
+            close=float(c),
+            volume=float(v),
+            is_open=False,
+        )
+        for ts, o, h, l, c, v in zip(
+            df["timestamp"], df["open"], df["high"], df["low"], df["close"], df["volume"]
+        )
+    ]
+
+
+def _file_time_bounds_utc(filename: str) -> tuple[datetime, datetime] | None:
+    """m1_YYYY_MM.parquet veya m1_YYYY.parquet dosya adından UTC kapsama aralığını döndürür."""
+    m_ym = re.match(r"^m1_(\d{4})_(\d{2})\.parquet$", filename)
+    if m_ym:
+        y, mo = int(m_ym.group(1)), int(m_ym.group(2))
+        if 1 <= mo <= 12:
+            start = datetime(y, mo, 1, tzinfo=timezone.utc)
+            end = datetime(y + 1, 1, 1, tzinfo=timezone.utc) if mo == 12 else datetime(y, mo + 1, 1, tzinfo=timezone.utc)
+            return start, end
+    m_y = re.match(r"^m1_(\d{4})\.parquet$", filename)
+    if m_y:
+        y = int(m_y.group(1))
+        return datetime(y, 1, 1, tzinfo=timezone.utc), datetime(y + 1, 1, 1, tzinfo=timezone.utc)
+    return None
 
 
 def get_archive_root() -> Path:
@@ -266,6 +315,38 @@ class HistoricalArchiveStore:
         self.yahoo = yahoo or YahooFinanceProvider()
         self.sync_progress: dict[str, dict[str, Any]] = {}
         self._sync_locks: dict[str, asyncio.Lock] = {}
+        self._cache_lock = threading.Lock()
+        self._status_cache: dict[str, tuple[tuple[tuple[str, int, int], ...], dict[str, Any]]] = {}
+        self._tail_cache: OrderedDict[
+            tuple[str, str, int, str, tuple[tuple[str, int, int], ...]], list[OHLCVBar]
+        ] = OrderedDict()
+        self._tail_cache_max = 64
+
+    def _archive_signature(self, sym_dir: Path) -> tuple[tuple[str, int, int], ...]:
+        if not sym_dir.exists():
+            return ()
+        entries: list[tuple[str, int, int]] = []
+        for pattern in ("m1_*.parquet", "yahoo_*.parquet"):
+            for fp in sym_dir.glob(pattern):
+                try:
+                    st = fp.stat()
+                    entries.append((fp.name, st.st_size, st.st_mtime_ns))
+                except OSError:
+                    continue
+        entries.sort()
+        return tuple(entries)
+
+    def invalidate_cache(self, symbol: str | None = None) -> None:
+        with self._cache_lock:
+            if symbol is None:
+                self._status_cache.clear()
+                self._tail_cache.clear()
+            else:
+                norm = normalize_symbol(symbol)
+                self._status_cache.pop(norm, None)
+                stale_keys = [k for k in self._tail_cache if k[0] == norm]
+                for k in stale_keys:
+                    self._tail_cache.pop(k, None)
 
     def _lock_for(self, symbol: str) -> asyncio.Lock:
         norm = normalize_symbol(symbol)
@@ -291,6 +372,15 @@ class HistoricalArchiveStore:
         spec = infer_instrument_spec(norm)
         sym_dir = self._sym_dir(norm)
         slug = self.histdata_slug(norm)
+        sig = self._archive_signature(sym_dir)
+
+        with self._cache_lock:
+            cached = self._status_cache.get(norm)
+            if cached is not None and cached[0] == sig:
+                out = dict(cached[1])
+                out["syncing"] = self.sync_progress.get(norm, {}).get("status") == "running"
+                out["progress"] = self.sync_progress.get(norm)
+                return out
 
         m1_files = sorted(sym_dir.glob("m1_*.parquet")) if sym_dir.exists() else []
         stock_files = sorted(sym_dir.glob("yahoo_*.parquet")) if sym_dir.exists() else []
@@ -315,7 +405,7 @@ class HistoricalArchiveStore:
                 except Exception:
                     continue
             days = (end_ts - start_ts).days if (start_ts is not None and end_ts is not None) else 0
-            return {
+            base_status = {
                 "symbol": norm,
                 "asset_class": spec.asset_class.value,
                 "source": "histdata_m1",
@@ -327,11 +417,8 @@ class HistoricalArchiveStore:
                 "start_date": start_ts.isoformat() if start_ts is not None else None,
                 "end_date": end_ts.isoformat() if end_ts is not None else None,
                 "coverage_years": round(days / 365.25, 2) if days > 0 else 0.0,
-                "syncing": self.sync_progress.get(norm, {}).get("status") == "running",
-                "progress": self.sync_progress.get(norm),
             }
-
-        if stock_files:
+        elif stock_files:
             # Hisse arşivi özeti
             daily_fp = sym_dir / "yahoo_1d.parquet"
             start_ts = None
@@ -345,7 +432,7 @@ class HistoricalArchiveStore:
                     start_ts = part["timestamp"].iloc[0]
                     end_ts = part["timestamp"].iloc[-1]
             days = (end_ts - start_ts).days if (start_ts is not None and end_ts is not None) else 0
-            return {
+            base_status = {
                 "symbol": norm,
                 "asset_class": spec.asset_class.value,
                 "source": "yahoo_archive",
@@ -357,22 +444,27 @@ class HistoricalArchiveStore:
                 "start_date": start_ts.isoformat() if start_ts is not None else None,
                 "end_date": end_ts.isoformat() if end_ts is not None else None,
                 "coverage_years": round(days / 365.25, 2) if days > 0 else 0.0,
-                "syncing": self.sync_progress.get(norm, {}).get("status") == "running",
-                "progress": self.sync_progress.get(norm),
+            }
+        else:
+            base_status = {
+                "symbol": norm,
+                "asset_class": spec.asset_class.value,
+                "source": "histdata_m1" if slug else "yahoo_archive",
+                "supported_4y": True,
+                "ready": False,
+                "files_count": 0,
+                "bars_m1": 0,
+                "size_mb": 0.0,
+                "start_date": None,
+                "end_date": None,
+                "coverage_years": 0.0,
             }
 
+        with self._cache_lock:
+            self._status_cache[norm] = (sig, base_status)
+
         return {
-            "symbol": norm,
-            "asset_class": spec.asset_class.value,
-            "source": "histdata_m1" if slug else "yahoo_archive",
-            "supported_4y": True,
-            "ready": False,
-            "files_count": 0,
-            "bars_m1": 0,
-            "size_mb": 0.0,
-            "start_date": None,
-            "end_date": None,
-            "coverage_years": 0.0,
+            **base_status,
             "syncing": self.sync_progress.get(norm, {}).get("status") == "running",
             "progress": self.sync_progress.get(norm),
         }
@@ -552,8 +644,11 @@ class HistoricalArchiveStore:
             slug = self.histdata_slug(norm)
 
             if slug:
-                return await self._sync_histdata(norm, slug, years, force, now, sym_dir)
-            return await self._sync_yahoo_stock(norm, years, force, sym_dir)
+                res = await self._sync_histdata(norm, slug, years, force, now, sym_dir)
+            else:
+                res = await self._sync_yahoo_stock(norm, years, force, sym_dir)
+            self.invalidate_cache(norm)
+            return res
 
     async def _sync_histdata(
         self,
@@ -667,10 +762,10 @@ class HistoricalArchiveStore:
         end_dt = end_date.astimezone(timezone.utc) if end_date else now
         start_dt = start_date.astimezone(timezone.utc) if start_date else (end_dt - timedelta(days=int(years * 365.25)))
 
-        status = self.get_status(norm)
+        status = await asyncio.to_thread(self.get_status, norm)
         if not status["ready"] and auto_sync:
             await self.sync_symbol(norm, years=max(years, 4))
-            status = self.get_status(norm)
+            status = await asyncio.to_thread(self.get_status, norm)
 
         sym_dir = self._sym_dir(norm)
         slug = self.histdata_slug(norm)
@@ -740,22 +835,7 @@ class HistoricalArchiveStore:
         if len(df) > 0:
             df = df[(df["timestamp"] >= start_dt) & (df["timestamp"] <= end_dt)].reset_index(drop=True)
 
-        bars: list[OHLCVBar] = [
-            OHLCVBar(
-                symbol=norm,
-                timeframe=tf,
-                timestamp=ts.to_pydatetime(),
-                open=float(o),
-                high=float(h),
-                low=float(l),
-                close=float(c),
-                volume=float(v),
-                is_open=False,
-            )
-            for ts, o, h, l, c, v in zip(
-                df["timestamp"], df["open"], df["high"], df["low"], df["close"], df["volume"]
-            )
-        ] if len(df) > 0 else []
+        bars: list[OHLCVBar] = await asyncio.to_thread(_df_to_ohlcv_bars, df, norm, tf) if len(df) > 0 else []
 
         # Hafta sonu (~52 saat) üzerindeki boşlukları kullanıcıya şeffaf olarak raporla
         gap_days = round(stitch_gap_hours / 24.0, 1) if stitch_gap_hours > 72.0 else 0.0
@@ -780,6 +860,81 @@ class HistoricalArchiveStore:
         }
         return bars, meta
 
+    async def load_recent_bars(
+        self,
+        symbol: str,
+        timeframe: str = "15m",
+        count: int = 300,
+        session_align: Literal["ny_close", "utc"] = "ny_close",
+    ) -> list[OHLCVBar]:
+        """
+        Canlı grafik backfill ve MTF HTF tamamlaması için arşivdeki son `count` mumu
+        dar takvim penceresi + dosya imzası bazlı RAM LRU önbelleğiyle (event-loop bloklamadan) döndürür.
+        """
+        norm = normalize_symbol(symbol)
+        tf = timeframe.lower()
+        target = max(1, int(count))
+        sym_dir = self._sym_dir(norm)
+        sig = self._archive_signature(sym_dir)
+        if not sig:
+            return []
+
+        cache_key = (norm, tf, target, session_align, sig)
+        with self._cache_lock:
+            cached = self._tail_cache.get(cache_key)
+            if cached is not None:
+                self._tail_cache.move_to_end(cache_key)
+                return list(cached)
+
+        status = await asyncio.to_thread(self.get_status, norm)
+        if not status["ready"]:
+            return []
+
+        now = datetime.now(timezone.utc)
+        anchor_end = now
+        end_iso = status.get("end_date")
+        if end_iso:
+            try:
+                parsed_end = datetime.fromisoformat(str(end_iso)).astimezone(timezone.utc)
+                anchor_end = min(now, parsed_end + timedelta(days=1))
+            except ValueError:
+                anchor_end = now
+
+        spec = infer_instrument_spec(norm)
+        tf_sec = _TF_SECONDS_ARCHIVE.get(tf, 900)
+        cal_mult = 6 if (spec.asset_class == AssetClass.STOCK and tf_sec <= 14400) else 2
+        pad_days = 14 if tf_sec <= 14400 else 30
+        start_dt = anchor_end - timedelta(seconds=tf_sec * target * cal_mult) - timedelta(days=pad_days)
+        slug = self.histdata_slug(norm)
+
+        def _load_tail_sync(q_start: datetime) -> list[OHLCVBar]:
+            if slug:
+                df = self._load_and_resample_m1(sym_dir, tf, q_start, anchor_end, session_align)
+            else:
+                df = self._load_yahoo_archive(sym_dir, tf, q_start, anchor_end)
+            if len(df) == 0:
+                return []
+            df = df[(df["timestamp"] >= q_start) & (df["timestamp"] <= anchor_end)]
+            if len(df) > target:
+                df = df.iloc[-target:]
+            return _df_to_ohlcv_bars(df.reset_index(drop=True), norm, tf)
+
+        bars = await asyncio.to_thread(_load_tail_sync, start_dt)
+        if len(bars) < target:
+            # Uzun tatil/seans boşluğu varsa pencereyi 2x genişletip son bir kez dene
+            wider_start = anchor_end - timedelta(seconds=tf_sec * target * cal_mult * 2) - timedelta(days=pad_days * 2)
+            wider_bars = await asyncio.to_thread(_load_tail_sync, wider_start)
+            if len(wider_bars) > len(bars):
+                bars = wider_bars[-target:]
+
+        with self._cache_lock:
+            self._tail_cache[cache_key] = list(bars)
+            self._tail_cache.move_to_end(cache_key)
+            while len(self._tail_cache) > self._tail_cache_max:
+                self._tail_cache.popitem(last=False)
+
+        return bars
+
     def _load_and_resample_m1(
         self,
         sym_dir: Path,
@@ -792,13 +947,21 @@ class HistoricalArchiveStore:
         if not files:
             return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"])
 
-        # Sadece ilgili yılların dosyalarını oku (hızlı!)
-        needed_years = set(range(start_dt.year - 1, end_dt.year + 1))
+        # Yalnızca [start_dt - 7gün, end_dt] aralığıyla kesişen yıllık/aylık dosyaları oku
+        lo_dt = start_dt - timedelta(days=7)
+        hi_dt = end_dt
+        needed_years = set(range(lo_dt.year, hi_dt.year + 1))
         parts: list[pd.DataFrame] = []
         for fp in files:
-            m = re.search(r"m1_(\d{4})", fp.name)
-            if m and int(m.group(1)) not in needed_years:
-                continue
+            bounds = _file_time_bounds_utc(fp.name)
+            if bounds is not None:
+                f_start, f_end = bounds
+                if f_end < lo_dt or f_start > hi_dt:
+                    continue
+            else:
+                m = re.search(r"m1_(\d{4})", fp.name)
+                if m and int(m.group(1)) not in needed_years:
+                    continue
             try:
                 parts.append(pd.read_parquet(fp))
             except Exception:

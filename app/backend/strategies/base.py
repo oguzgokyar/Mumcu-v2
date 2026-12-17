@@ -137,7 +137,11 @@ class BaseStrategy(ABC):
             "fields": fields_meta,
         }
 
-    def required_htf_timeframes(self, params: dict[str, Any] | None = None) -> list[str]:
+    def required_htf_timeframes(
+        self,
+        params: dict[str, Any] | None = None,
+        ltf_timeframe: str | None = None,
+    ) -> list[str]:
         """Üst zaman dilimi (MTF) verisi isteyen stratejiler için gereken kapanmış TF listesi."""
         return []
 

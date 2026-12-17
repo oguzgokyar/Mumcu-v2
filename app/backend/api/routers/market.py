@@ -164,9 +164,9 @@ async def market_live_view(
         (bars, used_source), tick = await asyncio.gather(bars_coro, tick_coro)
         dxy_bars = []
 
-    if len(bars) < limit and ctx.router.archive.get_status(norm)["ready"]:
-        arch_bars, _ = await ctx.router.archive.load_bars(
-            norm, timeframe=timeframe, years=1, auto_sync=False, stitch_live=False
+    if len(bars) < limit:
+        arch_bars = await ctx.router.archive.load_recent_bars(
+            norm, timeframe=timeframe, count=limit
         )
         if arch_bars:
             first_live_ts = bars[0].timestamp if bars else None

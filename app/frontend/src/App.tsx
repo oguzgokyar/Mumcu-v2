@@ -69,7 +69,7 @@ export function App() {
   const [watchlist, setWatchlist] = useState<InstrumentItem[]>([]);
   const [strategies, setStrategies] = useState<StrategyMeta[]>([]);
   const [globalSettings, setGlobalSettings] = useState<GlobalSettings | null>(null);
-  const [strategiesSubTab, setStrategiesSubTab] = useState<'catalog' | 'global'>(
+  const [strategiesSubTab, setStrategiesSubTab] = useState<'catalog' | 'notes' | 'global'>(
     initialRoute.strategiesSubTab || 'catalog'
   );
   const [autopilotSubTab, setAutopilotSubTab] = useState<'closed' | 'events'>(
@@ -113,7 +113,10 @@ export function App() {
       } else if (nextTab === 'scanner') {
         url = '/scanner';
       } else if (nextTab === 'strategies') {
-        url = buildStrategiesUrl(strategiesSubTab, route.selectedCatalogStrategyId);
+        url = buildStrategiesUrl(
+          strategiesSubTab,
+          strategiesSubTab === 'notes' ? route.selectedNoteId : route.selectedCatalogStrategyId
+        );
       } else if (nextTab === 'autopilot') {
         url = buildAutopilotUrl(autopilotSubTab);
       } else if (nextTab === 'backtest') {
@@ -134,6 +137,7 @@ export function App() {
       route.signalKind,
       route.signalRef,
       route.selectedCatalogStrategyId,
+      route.selectedNoteId,
       route.tab,
       strategiesSubTab,
       autopilotSubTab,
@@ -269,7 +273,7 @@ export function App() {
     [strategies, tab, symbol, timeframe]
   );
 
-  const openStrategiesTab = useCallback((sub: 'catalog' | 'global' = 'catalog') => {
+  const openStrategiesTab = useCallback((sub: 'catalog' | 'notes' | 'global' = 'catalog') => {
     setStrategiesSubTab(sub);
     setTab('strategies');
     const url = buildStrategiesUrl(sub);
@@ -535,6 +539,7 @@ export function App() {
             globalSettings={globalSettings}
             initialSubTab={strategiesSubTab}
             initialSelectedStrategyId={route.selectedCatalogStrategyId}
+            initialSelectedNoteId={route.selectedNoteId}
             onRouteChange={(sub, selId) => {
               setStrategiesSubTab(sub);
               const url = buildStrategiesUrl(sub, selId);
@@ -542,7 +547,8 @@ export function App() {
               setRoute({
                 tab: 'strategies',
                 strategiesSubTab: sub,
-                selectedCatalogStrategyId: selId,
+                selectedCatalogStrategyId: sub === 'catalog' ? selId : route.selectedCatalogStrategyId,
+                selectedNoteId: sub === 'notes' ? selId : route.selectedNoteId,
               });
             }}
             onRefreshAll={async () => {

@@ -74,12 +74,31 @@ class RecepHtfMsbParams(BaseModel):
         title="Sweep Bakış Penceresi (HTF Mum)",
         description="Süpürülecek HTF dış swing'in azami HTF mum yaşı",
     )
+    sweep_protect_bars: int = Field(
+        default=4,
+        ge=1,
+        le=24,
+        title="Sweep Koruma Penceresi (HTF Mum)",
+        description="İnceleme grafiğinde geçmiş bir sweep'in geçerli kalması için ekstremi aşılmadan geçmesi gereken HTF mum sayısı",
+    )
+    max_sweep_cluster_bars: int = Field(
+        default=2,
+        ge=1,
+        le=4,
+        title="Max Sweep Küme Mumu",
+        description="Gövde kırılımı olmadan ardışık fitil genişlemesinde son mumu asıl sweep sayma sınırı (1=yalnız tek mum, 2=2 mumlu sweep destekli)",
+    )
     msb_window_bars: int = Field(
         default=24,
         ge=4,
         le=72,
         title="5M MSB Penceresi (Mum)",
         description="HTF sweep kapanışından sonra 5M MSB/MSS kırılımı için azami 5M mum sayısı",
+    )
+    reject_pre_close_msb: bool = Field(
+        default=True,
+        title="HTF Kapanışı Öncesi Bayat MSB'yi Ele",
+        description="True ise HTF sweep mumu kapanmadan önceki 5M mumlarda zaten kırılmış bayat MSB kurulumlarını pas geçer",
     )
     ltf_swing_k: int = Field(
         default=2,
@@ -166,6 +185,7 @@ class HtfSweep:
     bar_close_ts: int
     bar_time: datetime
     invalidated_at_idx: int | None = None
+    cluster_len: int = 1
 
 
 @dataclass(frozen=True)
@@ -262,11 +282,16 @@ def detect_external_swings_4bar(
     if n < confirm_bars * 2:
         return []
 
-    # 1. Başlangıç dış yapısını (ilk onaylı 4-mum tepe & dip çifti) nedensel olarak kur
+    # 1. Başlangıç dış yapısını (ilk onaylı ve boot_idx'e kadar kırılmamış 4-mum tepe & dip çifti) nedensel kur
     first_h: ExtSwing | None = None
     first_l: ExtSwing | None = None
     boot_idx = 0
     for i in range(confirm_bars - 1, n):
+        # Henüz eşleşme tamamlanmadan ihlal edilen başlangıç adaylarını temizle
+        if first_h is not None and bars[i].high > first_h.price:
+            first_h = None
+        if first_l is not None and bars[i].low < first_l.price:
+            first_l = None
         p_idx = i - (confirm_bars - 1)
         if first_h is None and _is_local_high_4bar(bars, p_idx, confirm_bars):
             first_h = ExtSwing("H", p_idx, i, float(bars[p_idx].high), bars[p_idx].timestamp)
@@ -309,25 +334,31 @@ def detect_external_swings_4bar(
                     float(bars[cand_sh_idx].high),
                     bars[cand_sh_idx].timestamp,
                 )
-                seg_start = min(cand_sh_idx, max(active_sh.idx + 1, active_sl.idx))
-                sl_idx = min(range(seg_start, cand_sh_idx + 1), key=lambda k: bars[k].low)
-                if sl_idx > active_sl.idx:
-                    new_sl = ExtSwing(
-                        "L",
-                        sl_idx,
-                        i,
-                        float(bars[sl_idx].low),
-                        bars[sl_idx].timestamp,
-                    )
-                    out.append(new_sl)
-                    active_sl = new_sl
+                seg_start = max(active_sh.idx + 1, active_sl.idx)
+                if seg_start < cand_sh_idx:
+                    sl_idx = min(range(seg_start, cand_sh_idx), key=lambda k: bars[k].low)
+                    sl_low = bars[sl_idx].low
+                    if (
+                        sl_idx > active_sl.idx
+                        and (i - sl_idx + 1) >= confirm_bars
+                        and all(bars[k].low >= sl_low for k in range(sl_idx + 1, i + 1))
+                    ):
+                        new_sl = ExtSwing(
+                            "L",
+                            sl_idx,
+                            i,
+                            float(sl_low),
+                            bars[sl_idx].timestamp,
+                        )
+                        out.append(new_sl)
+                        active_sl = new_sl
                 out.append(new_sh)
                 active_sh = new_sh
                 up_break = False
                 cand_sh_idx = None
-                down_break = False
-                cand_sl_idx = None
-                continue
+                if down_break and cand_sl_idx is not None and bars[cand_sl_idx].low >= active_sl.price:
+                    down_break = False
+                    cand_sl_idx = None
 
         # Düşüş kırılımı (gövde kapanışı < active_sl.price)
         if not down_break:
@@ -346,26 +377,44 @@ def detect_external_swings_4bar(
                     float(bars[cand_sl_idx].low),
                     bars[cand_sl_idx].timestamp,
                 )
-                seg_start = min(cand_sl_idx, max(active_sl.idx + 1, active_sh.idx))
-                sh_idx = max(range(seg_start, cand_sl_idx + 1), key=lambda k: bars[k].high)
-                if sh_idx > active_sh.idx:
-                    new_sh = ExtSwing(
-                        "H",
-                        sh_idx,
-                        i,
-                        float(bars[sh_idx].high),
-                        bars[sh_idx].timestamp,
-                    )
-                    out.append(new_sh)
-                    active_sh = new_sh
+                seg_start = max(active_sl.idx + 1, active_sh.idx)
+                if seg_start < cand_sl_idx:
+                    sh_idx = max(range(seg_start, cand_sl_idx), key=lambda k: bars[k].high)
+                    sh_high = bars[sh_idx].high
+                    if (
+                        sh_idx > active_sh.idx
+                        and (i - sh_idx + 1) >= confirm_bars
+                        and all(bars[k].high <= sh_high for k in range(sh_idx + 1, i + 1))
+                    ):
+                        new_sh = ExtSwing(
+                            "H",
+                            sh_idx,
+                            i,
+                            float(sh_high),
+                            bars[sh_idx].timestamp,
+                        )
+                        out.append(new_sh)
+                        active_sh = new_sh
                 out.append(new_sl)
                 active_sl = new_sl
-                up_break = False
-                cand_sh_idx = None
                 down_break = False
                 cand_sl_idx = None
+                if up_break and cand_sh_idx is not None and bars[cand_sh_idx].high <= active_sh.price:
+                    up_break = False
+                    cand_sh_idx = None
 
     return out
+
+
+def _is_sweep_held_for_display(swp: HtfSweep, protect_bars: int) -> bool:
+    """
+    İnceleme grafiğinde (1H/15M) geçmiş geçerli sweep'lerin görünürlük şartı:
+    Ekstremi hiç aşılmadıysa veya en az `protect_bars` HTF mumu boyunca korunduktan sonra
+    günler/saatler sonra aşıldıysa geçerli (başarılı) sweep olarak gösterilir.
+    """
+    if swp.invalidated_at_idx is None:
+        return True
+    return (swp.invalidated_at_idx - swp.sweep_idx) >= max(1, protect_bars)
 
 
 def detect_valid_htf_sweeps(
@@ -373,11 +422,13 @@ def detect_valid_htf_sweeps(
     ext_swings: Sequence[ExtSwing],
     htf: str,
     max_lookback: int = 72,
+    max_cluster_bars: int = 2,
 ) -> list[HtfSweep]:
     """
-    Yalnızca onaylı dış yapı SH/SL üzerinde oluşan HTF likidite alımlarını (Sweep)
+    Yalnızca onaylı ve kırılmamış dış yapı SH/SL üzerinde oluşan HTF likidite alımlarını (Sweep)
     tespit eder ve sonraki mumlarda fitil ucunun aşılması durumunda `invalidated_at_idx`
-    kaydını işaretler.
+    kaydını işaretler. Ardışık 2+ mumlu sweep kümesinde gövde kırılımı olmadan fitil genişlerse
+    önceki mum geçersizleştirilir ve son reddeden mum yeni sweep olarak tescillenir.
     """
     htf_sec = HTF_SECONDS.get(htf.lower(), 3600)
     by_conf: dict[int, list[ExtSwing]] = {}
@@ -389,24 +440,68 @@ def detect_valid_htf_sweeps(
     sweeps: list[HtfSweep] = []
 
     for i, b in enumerate(bars):
-        # 1. Önceki mumda onaylanan dış swing'leri havuza ekle (sıfır look-ahead)
+        # 1. Önceki mumda onaylanan ve onay anına kadar ihlal edilmemiş dış swing'leri havuza ekle (sıfır look-ahead)
         for sw in by_conf.get(i - 1, []):
             if sw.kind == "H":
-                intact_h.append(sw)
+                if all(bars[k].high <= sw.price for k in range(sw.idx + 1, i)):
+                    intact_h.append(sw)
             else:
-                intact_l.append(sw)
+                if all(bars[k].low >= sw.price for k in range(sw.idx + 1, i)):
+                    intact_l.append(sw)
 
-        # 2. Mevcut aktif sweep'ler için "ötesine mum gelmeme" kontrolü
+        open_ts = int(b.timestamp.timestamp())
+        close_ts = open_ts + htf_sec
+
+        # 2. Mevcut aktif sweep'ler için "ötesine mum gelmeme" kontrolü (+ ardışık küme devamı)
+        bear_cluster_cands: list[HtfSweep] = []
+        bull_cluster_cands: list[HtfSweep] = []
         for swp in sweeps:
             if swp.invalidated_at_idx is not None:
                 continue
             if swp.direction == "BEAR" and b.high > swp.sweep_extreme:
                 swp.invalidated_at_idx = i
+                if (
+                    i == swp.sweep_idx + 1
+                    and swp.cluster_len < max_cluster_bars
+                    and b.close < swp.swept_level
+                ):
+                    bear_cluster_cands.append(
+                        HtfSweep(
+                            htf=htf.lower(),
+                            direction="BEAR",
+                            sweep_idx=i,
+                            sw_idx=swp.sw_idx,
+                            swept_level=swp.swept_level,
+                            swept_swing_time=swp.swept_swing_time,
+                            sweep_extreme=float(b.high),
+                            bar_open_ts=open_ts,
+                            bar_close_ts=close_ts,
+                            bar_time=b.timestamp,
+                            cluster_len=swp.cluster_len + 1,
+                        )
+                    )
             elif swp.direction == "BULL" and b.low < swp.sweep_extreme:
                 swp.invalidated_at_idx = i
-
-        open_ts = int(b.timestamp.timestamp())
-        close_ts = open_ts + htf_sec
+                if (
+                    i == swp.sweep_idx + 1
+                    and swp.cluster_len < max_cluster_bars
+                    and b.close > swp.swept_level
+                ):
+                    bull_cluster_cands.append(
+                        HtfSweep(
+                            htf=htf.lower(),
+                            direction="BULL",
+                            sweep_idx=i,
+                            sw_idx=swp.sw_idx,
+                            swept_level=swp.swept_level,
+                            swept_swing_time=swp.swept_swing_time,
+                            sweep_extreme=float(b.low),
+                            bar_open_ts=open_ts,
+                            bar_close_ts=close_ts,
+                            bar_time=b.timestamp,
+                            cluster_len=swp.cluster_len + 1,
+                        )
+                    )
 
         # 3. BSL (Üst tepe) Sweep kontrolü — Short
         keep_h: list[ExtSwing] = []
@@ -423,7 +518,7 @@ def detect_valid_htf_sweeps(
         intact_h = keep_h
         if swept_h_cands:
             best_sh = max(swept_h_cands, key=lambda s: (s.price, s.idx))
-            sweeps.append(
+            bear_cluster_cands.append(
                 HtfSweep(
                     htf=htf.lower(),
                     direction="BEAR",
@@ -437,6 +532,8 @@ def detect_valid_htf_sweeps(
                     bar_time=b.timestamp,
                 )
             )
+        if bear_cluster_cands:
+            sweeps.append(max(bear_cluster_cands, key=lambda s: (s.swept_level, s.sw_idx)))
 
         # 4. SSL (Alt dip) Sweep kontrolü — Long
         keep_l: list[ExtSwing] = []
@@ -453,7 +550,7 @@ def detect_valid_htf_sweeps(
         intact_l = keep_l
         if swept_l_cands:
             best_sl = min(swept_l_cands, key=lambda s: (s.price, -s.idx))
-            sweeps.append(
+            bull_cluster_cands.append(
                 HtfSweep(
                     htf=htf.lower(),
                     direction="BULL",
@@ -467,6 +564,8 @@ def detect_valid_htf_sweeps(
                     bar_time=b.timestamp,
                 )
             )
+        if bull_cluster_cands:
+            sweeps.append(min(bull_cluster_cands, key=lambda s: (s.swept_level, -s.sw_idx)))
 
     return sweeps
 
@@ -522,46 +621,64 @@ def _dedup_htf_sweeps(
     return merged
 
 
-def _find_impulse_base_swing(
+def _find_sweep_ext_5m_idx(
     bars_5m: Sequence[OHLCVBar],
-    swings_5m: Sequence[LtfSwing],
     swp: HtfSweep,
     post_start_idx: int,
-    max_causal_idx: int,
-) -> tuple[int, LtfSwing] | None:
-    """
-    Likiditeyi alan 5M itki dalgasının ekstrem mumunu (`ext_5m_idx`) ve bu dalganın
-    başlangıcındaki kırılmamış 5M swing dip/tepesini (`msb_swing`) bulur.
-    """
-    if post_start_idx <= 0 or not bars_5m:
-        return None
-    # Sweep mumuna denk gelen 5M aralığı
-    win_start_ts = swp.bar_open_ts - HTF_SECONDS.get(swp.htf, 3600)
+) -> int:
+    """Sweep HTF mumuna karşılık gelen 5M itki ekstrem mumunun indeksini bulur."""
+    hi_lim = min(len(bars_5m), post_start_idx + 1)
+    # 1. Önce yalnızca sweep HTF mumunun kendi aralığı [bar_open_ts, bar_close_ts)
     cand_indices = [
         idx
-        for idx in range(0, min(len(bars_5m), post_start_idx + 1))
-        if win_start_ts <= int(bars_5m[idx].timestamp.timestamp()) < swp.bar_close_ts
+        for idx in range(0, hi_lim)
+        if swp.bar_open_ts <= int(bars_5m[idx].timestamp.timestamp()) < swp.bar_close_ts
     ]
+    # 2. Veri boşluğu / hizalama kayması varsa bir önceki HTF mumu yedeği
+    if not cand_indices:
+        win_start_ts = swp.bar_open_ts - HTF_SECONDS.get(swp.htf, 3600)
+        cand_indices = [
+            idx
+            for idx in range(0, hi_lim)
+            if win_start_ts <= int(bars_5m[idx].timestamp.timestamp()) < swp.bar_close_ts
+        ]
     if not cand_indices:
         cand_indices = [max(0, post_start_idx - 1)]
 
     if swp.direction == "BEAR":
-        ext_idx = max(cand_indices, key=lambda idx: bars_5m[idx].high)
-        want_kind: Literal["H", "L"] = "L"
-    else:
-        ext_idx = min(cand_indices, key=lambda idx: bars_5m[idx].low)
-        want_kind = "H"
+        return max(cand_indices, key=lambda idx: bars_5m[idx].high)
+    return min(cand_indices, key=lambda idx: bars_5m[idx].low)
 
+
+def _collect_impulse_base_candidates(
+    bars_5m: Sequence[OHLCVBar],
+    swings_5m: Sequence[LtfSwing],
+    swp: HtfSweep,
+    ext_idx: int,
+    swing_indices: Sequence[int] | None = None,
+) -> list[LtfSwing]:
+    """
+    `ext_idx` öncesindeki son 48 5M mum içinde, itki sırasında kırılmamış
+    aday 5M dalga başlangıç dip/tepelerini en yeniden en eskiye döndürür.
+    """
+    want_kind: Literal["H", "L"] = "L" if swp.direction == "BEAR" else "H"
     lo_bound = max(0, ext_idx - 48)
-    for sw in reversed(swings_5m):
+
+    if swing_indices is not None:
+        end_pos = bisect.bisect_left(swing_indices, ext_idx)
+        start_pos = bisect.bisect_left(swing_indices, lo_bound)
+        window = swings_5m[start_pos:end_pos]
+    else:
+        window = swings_5m
+
+    cands: list[LtfSwing] = []
+    for sw in reversed(window):
         if sw.kind != want_kind:
             continue
         if sw.idx >= ext_idx:
             continue
         if sw.idx < lo_bound:
             break
-        if sw.confirmed_idx > max_causal_idx:
-            continue
         if swp.direction == "BEAR":
             if sw.price >= swp.sweep_extreme:
                 continue
@@ -572,8 +689,51 @@ def _find_impulse_base_swing(
                 continue
             if any(bars_5m[m].close > sw.price for m in range(sw.idx + 1, ext_idx + 1)):
                 continue
-        return ext_idx, sw
+        cands.append(sw)
+    return cands
 
+
+def _is_msb_broken_before_htf_close(
+    bars_5m: Sequence[OHLCVBar],
+    swp: HtfSweep,
+    msb_swing: LtfSwing,
+    ext_idx: int,
+    start_5m_idx: int,
+) -> bool:
+    """5M MSB seviyesi HTF mumu kapanmadan (start_5m_idx öncesi) çoktan kırıldıysa True döner."""
+    if start_5m_idx <= ext_idx + 1:
+        return False
+    if swp.direction == "BEAR":
+        return any(bars_5m[m].close < msb_swing.price for m in range(ext_idx + 1, start_5m_idx))
+    return any(bars_5m[m].close > msb_swing.price for m in range(ext_idx + 1, start_5m_idx))
+
+
+def _find_impulse_base_swing(
+    bars_5m: Sequence[OHLCVBar],
+    swings_5m: Sequence[LtfSwing],
+    swp: HtfSweep,
+    post_start_idx: int,
+    max_causal_idx: int,
+    *,
+    reject_pre_close_msb: bool = True,
+    swing_indices: Sequence[int] | None = None,
+) -> tuple[int, LtfSwing] | None:
+    """
+    Likiditeyi alan 5M itki dalgasının ekstrem mumunu (`ext_5m_idx`) ve bu dalganın
+    başlangıcındaki kırılmamış 5M swing dip/tepesini (`msb_swing`) bulur.
+    """
+    if post_start_idx <= 0 or not bars_5m:
+        return None
+    ext_idx = _find_sweep_ext_5m_idx(bars_5m, swp, post_start_idx)
+    cands = _collect_impulse_base_candidates(bars_5m, swings_5m, swp, ext_idx, swing_indices=swing_indices)
+    for sw in cands:
+        if sw.confirmed_idx > max_causal_idx:
+            continue
+        if reject_pre_close_msb and _is_msb_broken_before_htf_close(
+            bars_5m, swp, sw, ext_idx, post_start_idx
+        ):
+            return None
+        return ext_idx, sw
     return None
 
 
@@ -654,7 +814,13 @@ def _prepare_htf_pools(
         if len(seq) < p.swing_confirm_bars * 2 + 2:
             continue
         swings = detect_external_swings_4bar(seq, confirm_bars=p.swing_confirm_bars)
-        sweeps = detect_valid_htf_sweeps(seq, swings, tf, max_lookback=p.sweep_lookback_bars)
+        sweeps = detect_valid_htf_sweeps(
+            seq,
+            swings,
+            tf,
+            max_lookback=p.sweep_lookback_bars,
+            max_cluster_bars=p.max_sweep_cluster_bars,
+        )
         by_tf[tf] = (seq, swings, sweeps)
         ext_pools.append((seq, swings, HTF_SECONDS[tf]))
 
@@ -680,9 +846,11 @@ def _find_msb_trigger_for_sweep(
     close_5m_ts: Sequence[int],
     p: RecepHtfMsbParams,
     max_bar_idx: int,
+    swing_indices: Sequence[int] | None = None,
 ) -> tuple[int, LtfSwing, int] | None:
     """
-    Tek bir HTF sweep için 5M MSB/MSS tetik mumunu (veya bekleyen aktif referansı) arar.
+    Tek bir HTF sweep için 5M MSB/MSS tetik mumunu (veya bekleyen aktif referansı)
+    her bar `j` anında yalnızca `confirmed_idx <= j` bilgisiyle (canlı–backtest %100 eşit) arar.
     Döndürür: `(ext_5m_idx, msb_swing, msb_idx)` — `msb_idx == -1` ise henüz kırılmamış ve
     sweep ekstremi hâlâ korunuyor (WAIT_ZONE).
     """
@@ -692,15 +860,22 @@ def _find_msb_trigger_for_sweep(
 
     # Sweep HTF mumu kapandığında görünür olan ilk 5M bar (ts + 300 >= swp.bar_close_ts)
     start_5m_idx = bisect.bisect_left(close_5m_ts, swp.bar_close_ts, 0, n5)
-    if start_5m_idx >= n5:
+    if start_5m_idx <= 0 or start_5m_idx >= n5:
         return None
 
-    base_res = _find_impulse_base_swing(bars_5m, swings_5m, swp, start_5m_idx, max_bar_idx)
-    if base_res is None:
+    ext_5m_idx = _find_sweep_ext_5m_idx(bars_5m, swp, start_5m_idx)
+    cands = _collect_impulse_base_candidates(
+        bars_5m,
+        swings_5m,
+        swp,
+        ext_5m_idx,
+        swing_indices=swing_indices,
+    )
+    if not cands:
         return None
-    ext_5m_idx, msb_swing = base_res
 
     end_5m_idx = min(n5 - 1, start_5m_idx + p.msb_window_bars)
+    last_msb_swing: LtfSwing | None = None
     for j in range(start_5m_idx, end_5m_idx + 1):
         bj = bars_5m[j]
         # Ötesine mum gelmeme kuralı (5M seviyesinde anlık geçersizleşme)
@@ -709,16 +884,25 @@ def _find_msb_trigger_for_sweep(
         if swp.direction == "BULL" and bj.low < swp.sweep_extreme:
             return None
 
-        if msb_swing.confirmed_idx > j:
+        # Bar `j` anında onaylanmış en güncel 5M dalga başlangıç swing'ini seç (sıfır look-ahead)
+        msb_swing = next((sw for sw in cands if sw.confirmed_idx <= j), None)
+        if msb_swing is None:
             continue
+
+        if p.reject_pre_close_msb and _is_msb_broken_before_htf_close(
+            bars_5m, swp, msb_swing, ext_5m_idx, start_5m_idx
+        ):
+            return None
+
+        last_msb_swing = msb_swing
         if swp.direction == "BEAR" and bj.close < msb_swing.price:
             return (ext_5m_idx, msb_swing, j)
         if swp.direction == "BULL" and bj.close > msb_swing.price:
             return (ext_5m_idx, msb_swing, j)
 
-    # Pencere süresi dolmadıysa beklemede
-    if (n5 - 1 - start_5m_idx) <= p.msb_window_bars:
-        return (ext_5m_idx, msb_swing, -1)
+    # Pencere süresi dolmadıysa ve en az bir onaylı referans swing varsa beklemede
+    if last_msb_swing is not None and (n5 - 1 - start_5m_idx) <= p.msb_window_bars:
+        return (ext_5m_idx, last_msb_swing, -1)
     return None
 
 
@@ -736,7 +920,13 @@ class RecepHtfMsbStrategy(BaseStrategy):
     required_indicators = ["swings", "liquidity_sweep", "bos_choch", "atr_14"]
     params_model = RecepHtfMsbParams
 
-    def required_htf_timeframes(self, params: dict[str, Any] | None = None) -> list[str]:
+    def required_htf_timeframes(
+        self,
+        params: dict[str, Any] | None = None,
+        ltf_timeframe: str | None = None,
+    ) -> list[str]:
+        if ltf_timeframe is not None and str(ltf_timeframe).lower() != "5m":
+            return []
         p: RecepHtfMsbParams = self.parse_params(params)  # type: ignore[assignment]
         return ["1h", "15m"] if p.htf_mode == "both" else [p.htf_mode]
 
@@ -766,8 +956,15 @@ class RecepHtfMsbStrategy(BaseStrategy):
         # Kullanıcı grafiği 1H/15M üst zaman diliminde inceliyorsa o TF'nin dış swing + geçerli sweep'lerini çiz
         if tf_l in ("15m", "1h"):
             ext_sw = detect_external_swings_4bar(bars, confirm_bars=p.swing_confirm_bars)
-            raw_swp = detect_valid_htf_sweeps(bars, ext_sw, tf_l, max_lookback=p.sweep_lookback_bars)
-            valid_swp = [s for s in raw_swp if s.invalidated_at_idx is None]
+            raw_swp = detect_valid_htf_sweeps(
+                bars,
+                ext_sw,
+                tf_l,
+                max_lookback=p.sweep_lookback_bars,
+                max_cluster_bars=p.max_sweep_cluster_bars,
+            )
+            valid_swp = [s for s in raw_swp if _is_sweep_held_for_display(s, p.sweep_protect_bars)]
+            active_swp = [s for s in raw_swp if s.invalidated_at_idx is None]
             overlays = self._compose_htf_inspection_overlays(bars, ext_sw, valid_swp, p)
             return StrategyDecision(
                 strategy_id=self.id,
@@ -775,17 +972,21 @@ class RecepHtfMsbStrategy(BaseStrategy):
                 symbol=ctx.symbol,
                 timeframe=ctx.timeframe,
                 setup=Direction.NONE,
-                score=15 if valid_swp else 0,
-                stage_code="WAIT_ZONE" if valid_swp else "NO_ZONE",
+                score=15 if active_swp else 0,
+                stage_code="WAIT_ZONE" if active_swp else "NO_ZONE",
                 reason=(
                     f"{tf_l.upper()} inceleme görünümü: {len(ext_sw)} dış swing, {len(valid_swp)} geçerli sweep "
-                    "(girişler 5M grafiğinde tetiklenir)"
+                    f"({len(active_swp)} aktif · girişler 5M grafiğinde tetiklenir)"
                 ),
                 atr14=atr_now,
                 bar_time=last_bar.timestamp,
                 checklist=[
-                    {"step": f"Dış Yapı Swing (4 Mum)", "ok": len(ext_sw) >= 2, "detail": f"{len(ext_sw)} dış SH/SL"},
-                    {"step": f"Geçerli {tf_l.upper()} Sweep", "ok": len(valid_swp) > 0, "detail": f"{len(valid_swp)} aktif sweep"},
+                    {"step": "Dış Yapı Swing (4 Mum)", "ok": len(ext_sw) >= 2, "detail": f"{len(ext_sw)} dış SH/SL"},
+                    {
+                        "step": f"Geçerli {tf_l.upper()} Sweep",
+                        "ok": len(valid_swp) > 0,
+                        "detail": f"{len(valid_swp)} geçerli ({len(active_swp)} aktif)",
+                    },
                     {"step": "5M Yürütme TF", "ok": False, "detail": "Canlı giriş için 5m zaman dilimi kullanılır"},
                 ],
                 overlays=overlays,
@@ -824,13 +1025,22 @@ class RecepHtfMsbStrategy(BaseStrategy):
         valid_htf_sweeps = [s for s in merged_sweeps if s.invalidated_at_idx is None]
         swings_5m_ext = detect_external_swings_4bar(bars, confirm_bars=p.swing_confirm_bars)
         swings_5m_ltf = detect_ltf_swings(bars, k=p.ltf_swing_k)
+        swings_5m_idx = [s.idx for s in swings_5m_ltf]
         close_5m_ts = [int(b.timestamp.timestamp()) + 300 for b in bars]
 
         ready_setup: RecepSetup | None = None
         wait_setup: tuple[HtfSweep, int, LtfSwing] | None = None
 
         for swp in reversed(valid_htf_sweeps):
-            res = _find_msb_trigger_for_sweep(bars, swings_5m_ltf, swp, close_5m_ts, p, n - 1)
+            res = _find_msb_trigger_for_sweep(
+                bars,
+                swings_5m_ltf,
+                swp,
+                close_5m_ts,
+                p,
+                n - 1,
+                swing_indices=swings_5m_idx,
+            )
             if res is None:
                 continue
             ext_5m_idx, msb_sw, msb_idx = res
@@ -1040,6 +1250,7 @@ class RecepHtfMsbStrategy(BaseStrategy):
             return (lambda _i: None), None
 
         swings_5m_ltf = detect_ltf_swings(bars, k=p.ltf_swing_k)
+        swings_5m_idx = [s.idx for s in swings_5m_ltf]
         signals_by_idx: dict[int, tuple[Direction, float, str, str, float]] = {}
 
         # Her geçerli sweep için O(msb_window) taramayla tam MSB tetik barını bul
@@ -1052,7 +1263,15 @@ class RecepHtfMsbStrategy(BaseStrategy):
             start_5m = bisect.bisect_left(close_5m_ts, swp.bar_close_ts)
             if start_5m >= n:
                 continue
-            res = _find_msb_trigger_for_sweep(bars, swings_5m_ltf, swp, close_5m_ts, p, n - 1)
+            res = _find_msb_trigger_for_sweep(
+                bars,
+                swings_5m_ltf,
+                swp,
+                close_5m_ts,
+                p,
+                n - 1,
+                swing_indices=swings_5m_idx,
+            )
             if res is None:
                 continue
             _ext_5m, msb_sw, msb_idx = res
@@ -1125,10 +1344,11 @@ class RecepHtfMsbStrategy(BaseStrategy):
                 "direction": "high" if sw.kind == "H" else "low",
                 "label": "SH" if sw.kind == "H" else "SL",
             }
-            for sw in ext_swings[-24:]
+            for sw in ext_swings[-40:]
         ]
-        for swp in valid_sweeps[-5:]:
+        for swp in valid_sweeps[-12:]:
             dir_str = "bullish" if swp.direction == "BULL" else "bearish"
+            is_active = swp.invalidated_at_idx is None
             out["liquidity"].append(
                 {
                     "kind": "liquidity",
@@ -1139,9 +1359,9 @@ class RecepHtfMsbStrategy(BaseStrategy):
                     "swept": True,
                     "label": f"{swp.htf.upper()} {'SSL' if swp.direction == 'BULL' else 'BSL'} Sweep",
                     "role": "primary",
-                    "color": "#f59e0b",
+                    "color": "#f59e0b" if is_active else "rgba(245, 158, 11, 0.78)",
                     "line_style": "dashed",
-                    "line_width": 1.6,
+                    "line_width": 1.6 if is_active else 1.25,
                 }
             )
             out["markers"].append(
@@ -1182,7 +1402,7 @@ class RecepHtfMsbStrategy(BaseStrategy):
                 "direction": "high" if sw.kind == "H" else "low",
                 "label": "SH" if sw.kind == "H" else "SL",
             }
-            for sw in swings_5m_ext[-24:]
+            for sw in swings_5m_ext[-40:]
         ]
 
         if ready_setup is not None:
@@ -1309,24 +1529,42 @@ class RecepHtfMsbStrategy(BaseStrategy):
             )
             out["suppress_setup_zone_box"] = True
         else:
-            for swp in valid_htf_sweeps[-3:]:
+            visible_swps = [s for s in valid_htf_sweeps if s.bar_close_ts >= first_5m_t][-3:]
+            for idx_s, swp in enumerate(visible_swps):
                 dir_str = "bullish" if swp.direction == "BULL" else "bearish"
-                swp_t = max(first_5m_t, swp.bar_open_ts)
+                is_latest = idx_s == len(visible_swps) - 1
+                start_t = max(first_5m_t, int(swp.swept_swing_time.timestamp()))
+                end_t = min(last_5m_t, max(swp.bar_open_ts, swp.bar_close_ts - 300))
+                if end_t <= start_t:
+                    end_t = min(last_5m_t, start_t + 300)
+                if end_t <= start_t:
+                    continue
                 out["liquidity"].append(
                     {
                         "kind": "liquidity",
                         "direction": dir_str,
-                        "start_time": max(first_5m_t, int(swp.swept_swing_time.timestamp())),
-                        "end_time": min(last_5m_t, swp_t),
+                        "start_time": start_t,
+                        "end_time": end_t,
                         "price": round(float(swp.swept_level), 6),
                         "swept": True,
-                        "label": f"{swp.htf.upper()} Sweep",
-                        "role": "context",
-                        "color": "rgba(250, 204, 21, 0.55)",
+                        "label": f"{swp.htf.upper()} {'SSL' if swp.direction == 'BULL' else 'BSL'} Sweep",
+                        "role": "primary" if is_latest else "context",
+                        "color": "#f59e0b" if is_latest else "rgba(250, 204, 21, 0.55)",
                         "line_style": "dashed",
-                        "line_width": 1.0,
+                        "line_width": 1.4 if is_latest else 1.0,
                     }
                 )
+                if is_latest:
+                    mk_t = min(last_5m_t, max(first_5m_t, swp.bar_open_ts))
+                    out["markers"].append(
+                        {
+                            "time": mk_t,
+                            "position": "belowBar" if swp.direction == "BULL" else "aboveBar",
+                            "shape": "arrowUp" if swp.direction == "BULL" else "arrowDown",
+                            "color": "#f59e0b",
+                            "text": f"SWP {swp.htf.upper()}",
+                        }
+                    )
 
         out["layers_meta"] = [
             make_layer_meta("liquidity", "HTF Sweep & Hedef", default_visible=True, color="amber", count=len(out["liquidity"])),

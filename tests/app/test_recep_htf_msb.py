@@ -127,9 +127,25 @@ def test_external_swings_reject_internal_structure_and_use_4bar_wick_rule():
 def test_sweep_invalidated_when_subsequent_candle_exceeds_extreme():
     bars = _build_htf_series_with_internal_and_sweep(invalidate_after=True)
     sw = detect_external_swings_4bar(bars, confirm_bars=4)
-    sweeps = detect_valid_htf_sweeps(bars, sw, "1h", max_lookback=72)
-    assert len(sweeps) == 1
-    assert sweeps[0].invalidated_at_idx == 24
+
+    # 1. Tek mumlu modda (max_cluster_bars=1): 24. mum 2034 ötesine geçtiği için 23. mum sweep iptal olur
+    sweeps_single = detect_valid_htf_sweeps(bars, sw, "1h", max_lookback=72, max_cluster_bars=1)
+    assert len(sweeps_single) == 1
+    assert sweeps_single[0].invalidated_at_idx == 24
+
+    # 2. 2 mumlu küme modunda (varsayılan max_cluster_bars=2):
+    #    - 24. mum 2030 altında kapandığı için 23. mum yine iptal olur, 24. mum (2036) yeni asıl sweep olur
+    sweeps_cluster = detect_valid_htf_sweeps(bars, sw, "1h", max_lookback=72, max_cluster_bars=2)
+    assert len(sweeps_cluster) == 2
+    assert sweeps_cluster[0].sweep_idx == 23 and sweeps_cluster[0].invalidated_at_idx == 24
+    assert sweeps_cluster[1].sweep_idx == 24 and sweeps_cluster[1].sweep_extreme == 2036.0
+    assert sweeps_cluster[1].cluster_len == 2 and sweeps_cluster[1].invalidated_at_idx is None
+
+    # 3. 24. mum 2030 üstünde gövde kapanışı yaparsa 2. mum da sweep sayılmaz!
+    bars_body_break = list(bars[:-1]) + [_bar(24, 2027.0, 2036.0, 2026.0, 2032.0, tf="1h", step_sec=3600)]
+    sweeps_body = detect_valid_htf_sweeps(bars_body_break, sw, "1h", max_lookback=72, max_cluster_bars=2)
+    assert len(sweeps_body) == 1
+    assert sweeps_body[0].invalidated_at_idx == 24
 
 
 def test_causal_htf_filter_excludes_unclosed_1h_bar():
@@ -450,4 +466,225 @@ def test_symmetric_bull_ssl_sweep_5m_msb_and_simulator_execution():
     assert tr["direction"] == "BUY"
     assert tr["exit_reason"] == "TP1_HIT"
     assert tr["pnl"] > 0
+
+
+def test_paired_opposite_swing_rejects_prebroken_and_same_candle():
+    """
+    Yeni dış SH onaylanırken:
+    - Outside-bar üzerinde `sl_idx == cand_sh_idx` (aynı mumda SH+SL) üretilmemeli,
+    - `cand_sh_idx + 1 .. confirmed_idx` arasında zaten kırılmış karşıt dip SL olarak tescillenmemeli,
+    - Dolayısıyla önceden kırılmış bir SL üzerinde sahte sweep üretilmemeli.
+    """
+    specs = [
+        (2010, 2014, 2008, 2012),  # 0
+        (2012, 2017, 2011, 2016),  # 1
+        (2016, 2020, 2014, 2015),  # 2 -> SH0=2020
+        (2015, 2018, 2010, 2011),  # 3
+        (2011, 2012, 2004, 2005),  # 4
+        (2005, 2007, 2000, 2003),  # 5 -> SL0=2000
+        (2003, 2008, 2002, 2007),  # 6
+        (2007, 2011, 2005, 2009),  # 7
+        (2009, 2012, 2006, 2010),  # 8 -> boot_idx
+        # Önce ilk dış yükseliş SH1=2028 (active_sh.idx=10 > active_sl.idx=5 yapmak için)
+        (2010, 2023, 2009, 2022),  # 9 -> close > 2020
+        (2022, 2028, 2020, 2025),  # 10 -> SH1=2028 (1. mum)
+        (2025, 2027, 2021, 2023),  # 11 -> 2. mum
+        (2023, 2026, 2020, 2022),  # 12 -> 3. mum
+        (2022, 2025, 2019, 2021),  # 13 -> 4. mum (SH1 onay)
+        # Şimdi idx=14'te sığ bir dip (2018) ve idx=15'te outside-bar kırılım (high=2036, low=2017, close=2032),
+        # ardından idx=16..18 fiyat hızla 2012'ye düşerek hem 2018'i hem 2017'yi kırar!
+        (2021, 2024, 2018, 2023),  # 14 -> aday dip 2018
+        (2023, 2036, 2017, 2032),  # 15 -> outside-bar zirve 2036 (1. mum)
+        (2032, 2034, 2015, 2016),  # 16 -> 2. mum (2018 ve 2017 kırıldı!)
+        (2016, 2020, 2013, 2014),  # 17 -> 3. mum
+        (2014, 2019, 2012, 2015),  # 18 -> 4. mum (SH2=2036 onaylanır)
+        # 19: 2017 altında fitil, üstünde kapanış — eğer 2018/2017 hatalı tescillenseydi sahte SSL sweep olurdu!
+        (2015, 2020, 2014, 2019),  # 19
+    ]
+    bars = [_bar(i, o, h, l, c, tf="1h", step_sec=3600) for i, (o, h, l, c) in enumerate(specs)]
+    sws = detect_external_swings_4bar(bars, confirm_bars=4)
+
+    # Aynı mumda hem H hem L olmamalı
+    seen_indices: set[int] = set()
+    for s in sws:
+        assert s.idx not in seen_indices
+        seen_indices.add(s.idx)
+        # Onay anına kadar hiçbir dış swing ihlal edilmiş olmamalı
+        if s.kind == "H":
+            assert all(bars[k].high <= s.price for k in range(s.idx + 1, s.confirmed_idx + 1))
+        else:
+            assert all(bars[k].low >= s.price for k in range(s.idx + 1, s.confirmed_idx + 1))
+        # 4 mum kuralı her swing için sağlanmalı
+        assert (s.confirmed_idx - s.idx + 1) >= 4
+
+    # Kırılmış 2018 veya 2017 dip olarak eklenmemeli ve bar 19 sahte sweep üretmemeli
+    assert all(not (s.kind == "L" and s.price in (2018.0, 2017.0)) for s in sws)
+    sweeps = detect_valid_htf_sweeps(bars, sws, "1h", max_lookback=72)
+    assert all(swp.sweep_idx != 19 for swp in sweeps)
+
+
+def test_dual_break_preserves_active_opposite_breakdown():
+    """`up_break` onaylandığı barda aktif bir `down_break` varsa haksız yere sıfırlanmamalı."""
+    specs = [
+        (2010, 2014, 2008, 2012),  # 0
+        (2012, 2017, 2011, 2016),  # 1
+        (2016, 2020, 2014, 2015),  # 2 -> SH0=2020
+        (2015, 2018, 2010, 2011),  # 3
+        (2011, 2012, 2004, 2005),  # 4
+        (2005, 2007, 2000, 2003),  # 5 -> SL0=2000
+        (2003, 2008, 2002, 2007),  # 6
+        (2007, 2011, 2005, 2009),  # 7
+        (2009, 2012, 2006, 2010),  # 8 -> boot_idx
+        (2010, 2026, 2009, 2023),  # 9 -> up_break (1. mum SH1=2026)
+        (2023, 2024, 1995, 1997),  # 10 -> 2. mum SH1, aynı zamanda down_break (<2000, 1. mum SL1=1995)
+        (1997, 2002, 1996, 2001),  # 11 -> 3. mum SH1, 2. mum SL1
+        (2001, 2004, 1997, 2002),  # 12 -> 4. mum SH1 onaylanır! (3. mum SL1 hâlâ aktif olmalı)
+        (2002, 2005, 1998, 2003),  # 13 -> 4. mum SL1=1995 onaylanmalı!
+    ]
+    bars = [_bar(i, o, h, l, c, tf="1h", step_sec=3600) for i, (o, h, l, c) in enumerate(specs)]
+    sws = detect_external_swings_4bar(bars, confirm_bars=4)
+    assert any(s.kind == "H" and s.price == 2026.0 and s.confirmed_idx == 12 for s in sws)
+    assert any(s.kind == "L" and s.price == 1995.0 and s.confirmed_idx == 13 for s in sws)
+
+
+def test_stale_pre_close_5m_msb_rejected_while_closing_bar_msb_accepted():
+    """
+    1H sweep mumu (idx=48..59) kapanmadan önce (ör. idx=58'de) 5M MSB seviyesi çoktan
+    kapanışla kırıldıysa `reject_pre_close_msb=True` bu bayat girişi elemeli;
+    ancak kırılım tam 1H kapanış 5M mumunda (idx=59) ilk kez oluyorsa kabul etmeli.
+    """
+    htf_1h, bars_5m = _build_mtf_5m_and_htf_for_msb_test()
+    strat = RecepHtfMsbStrategy()
+
+    # Senaryo A: idx=58'de (1H kapanışından 1 bar önce) 2022.0 altında kapanış (bayat kırılım)
+    stale_5m = list(bars_5m[:60])
+    b58 = stale_5m[58]
+    b59 = stale_5m[59]
+    stale_5m[58] = OHLCVBar(
+        symbol=b58.symbol, timeframe="5m", timestamp=b58.timestamp,
+        open=2027.0, high=2027.5, low=2020.5, close=2021.0, volume=100.0,
+    )
+    stale_5m[59] = OHLCVBar(
+        symbol=b59.symbol, timeframe="5m", timestamp=b59.timestamp,
+        open=2021.0, high=2022.0, low=2019.0, close=2020.0, volume=100.0,
+    )
+    dec_reject = strat.evaluate(
+        StrategyContext(
+            symbol="XAUUSD", timeframe="5m", bars=stale_5m, live_price=2020.0,
+            htf_bars={"1h": htf_1h}, params={"reject_pre_close_msb": True},
+        )
+    )
+    assert dec_reject.setup == Direction.NONE
+
+    # Parametre False yapılırsa bayat kırılım yine de tetiklenebilir
+    dec_allow = strat.evaluate(
+        StrategyContext(
+            symbol="XAUUSD", timeframe="5m", bars=stale_5m, live_price=2020.0,
+            htf_bars={"1h": htf_1h}, params={"reject_pre_close_msb": False},
+        )
+    )
+    assert dec_allow.setup == Direction.SELL
+
+    # Senaryo B: İlk kırılım tam 1H kapanış 5M mumunda (idx=59) gerçekleşirse kabul edilmeli
+    fresh_close_5m = list(bars_5m[:60])
+    fresh_close_5m[59] = OHLCVBar(
+        symbol=b59.symbol, timeframe="5m", timestamp=b59.timestamp,
+        open=2027.5, high=2028.0, low=2019.5, close=2020.5, volume=100.0,
+    )
+    dec_fresh = strat.evaluate(
+        StrategyContext(
+            symbol="XAUUSD", timeframe="5m", bars=fresh_close_5m, live_price=2020.5,
+            htf_bars={"1h": htf_1h}, params={"reject_pre_close_msb": True},
+        )
+    )
+    assert dec_fresh.setup == Direction.SELL
+    assert dec_fresh.stage_code == "READY"
+
+
+def test_live_evaluate_and_backtest_signal_fn_exact_parity():
+    """Aynı nedensel HTF verisi üzerinde canlı `evaluate()` ile backtest `signal_fn` bar-bar birebir eşleşmeli."""
+    htf_1h, bars_5m = _build_mtf_5m_and_htf_for_msb_test()
+    # Ek olarak 5M serisini birkaç bar uzat
+    last = bars_5m[-1]
+    extra = [
+        _bar(k, 2020.0 - k * 0.5, 2021.0 - k * 0.5, 2018.0 - k * 0.5, 2019.0 - k * 0.5,
+             tf="5m", step_sec=300, start=last.timestamp + timedelta(minutes=5))
+        for k in range(5)
+    ]
+    full_5m = bars_5m + extra
+
+    strat = RecepHtfMsbStrategy()
+    req = BacktestRequest(symbol="XAUUSD", timeframe="5m", strategy_ids=["recep_htf_msb"])
+    cache = _CausalPrecomputeCache(full_5m)
+    bt_fn, _ = _make_causal_signal_fn(
+        strat, full_5m, req, {}, cache, timeframe="5m", htf_datasets={"1h": htf_1h}
+    )
+
+    for i in range(40, len(full_5m)):
+        sub5 = full_5m[: i + 1]
+        causal_htf = filter_closed_htf_bars({"1h": htf_1h}, ltf_timeframe="5m", eval_bars=sub5)
+        dec = strat.evaluate(
+            StrategyContext(
+                symbol="XAUUSD", timeframe="5m", bars=sub5, live_price=sub5[-1].close, htf_bars=causal_htf
+            )
+        )
+        bt_sig = bt_fn(i)
+        live_dir = dec.setup if dec.setup in (Direction.BUY, Direction.SELL) else None
+        bt_dir = bt_sig[0] if bt_sig is not None else None
+        assert live_dir == bt_dir, f"Bar {i} canlı={live_dir} != backtest={bt_dir}"
+        if bt_sig is not None:
+            assert dec.stop_loss == pytest.approx(bt_sig[1], rel=1e-5)
+            assert dec.take_profit_1 == pytest.approx(bt_sig[4], rel=1e-5)
+
+
+def test_htf_inspection_keeps_held_sweeps_and_5m_overlay_no_zero_width():
+    """
+    1. 1H inceleme görünümünde `sweep_protect_bars` (4 mum) boyunca korunan başarılı geçmiş sweep,
+       günler sonra fiyat geri dönüp aşsa bile grafikte görünmeye devam etmeli.
+    2. 5M görünümünde kurulum yokken üretilen HTF sweep çizgilerinde asla `start_time >= end_time`
+       sıfır genişlikli çizgi olmamalı.
+    """
+    bars_1h = _build_htf_series_with_internal_and_sweep(invalidate_after=False)
+    # Bar 23 geçerli sweep (extreme=2034). Bar 24..28 boyunca 2034 aşılmaz (5 mum korundu -> başarılı!)
+    # Bar 29'da fiyat geri gelip 2040 yapar -> incelemede bar 23 hâlâ görünmeli!
+    t0 = bars_1h[0].timestamp
+    for idx, (o, h, l, c) in enumerate(
+        [
+            (2027, 2029, 2020, 2021),  # 24 (+1)
+            (2021, 2023, 2015, 2016),  # 25 (+2)
+            (2016, 2019, 2014, 2018),  # 26 (+3)
+            (2018, 2025, 2017, 2024),  # 27 (+4 -> 4 mum koruma tamam!)
+            (2024, 2032, 2023, 2031),  # 28 (+5)
+            (2031, 2040, 2030, 2038),  # 29 (+6 -> 2034 aşıldı ama geçmiş başarılı sweep korunmalı)
+        ],
+        start=24,
+    ):
+        bars_1h.append(_bar(idx, o, h, l, c, tf="1h", step_sec=3600, start=t0))
+    # 40 bar sınırını aşmak için başına değil sonuna güvenli konsolidasyon ekle
+    for idx in range(30, 44):
+        bars_1h.append(_bar(idx, 2036, 2039, 2034, 2037, tf="1h", step_sec=3600, start=t0))
+
+    strat = RecepHtfMsbStrategy()
+    ctx_1h = StrategyContext(symbol="XAUUSD", timeframe="1h", bars=bars_1h, live_price=bars_1h[-1].close)
+    dec_1h = strat.evaluate(ctx_1h)
+    ov_1h = strat.build_overlays(ctx_1h, dec_1h)
+    assert any(l["price"] == 2030.0 and "BSL Sweep" in l["label"] for l in ov_1h["liquidity"])
+    assert any(m["text"] == "SWP 1H" for m in ov_1h["markers"])
+
+    # 5M görünümünde HTF sweep pencere öncesinde kalmışsa sıfır genişlikli çizgi çıkmamalı
+    htf_1h_clean, bars_5m = _build_mtf_5m_and_htf_for_msb_test()
+    # 5M penceresini sweep'ten 4 saat sonrasına kaydır (aktif kurulum yok)
+    late_start = htf_1h_clean[23].timestamp + timedelta(hours=5)
+    late_5m = [
+        _bar(k, 2025.0, 2026.0, 2024.0, 2025.5, tf="5m", step_sec=300, start=late_start)
+        for k in range(50)
+    ]
+    ctx_5m = StrategyContext(
+        symbol="XAUUSD", timeframe="5m", bars=late_5m, live_price=late_5m[-1].close, htf_bars={"1h": htf_1h_clean}
+    )
+    dec_5m = strat.evaluate(ctx_5m)
+    ov_5m = strat.build_overlays(ctx_5m, dec_5m)
+    for lq in ov_5m["liquidity"]:
+        assert lq["end_time"] > lq["start_time"], f"Sıfır genişlikli overlay çizgisi: {lq}"
+
 

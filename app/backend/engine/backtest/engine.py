@@ -202,7 +202,7 @@ class BacktestEngine:
                     # Canlı Kokpit ile birebir aynı tek kaynaklı overlay hattı
                     eff_tp_r = float(rcfg.tp_value or req.tp_r_multiple) if rcfg.tp_mode == "rr" else req.tp_r_multiple
                     ov_htf_bars = {
-                        h: b_list[-min(len(b_list), 500) :]
+                        h: b_list[-min(len(b_list), 700) :]
                         for h, b_list in strat_htfs.items()
                     }
                     _, strat_ov = build_strategy_chart_bundle(

@@ -33,9 +33,9 @@ class MarketDataRouter:
             biquote_rest=self.biquote_rest,
             yahoo=self.yahoo,
         )
-        self._bar_cache: dict[tuple[str, str, str, int], tuple[float, list[OHLCVBar]]] = {}
+        self._bar_cache: dict[tuple[str, str, str], tuple[float, int, list[OHLCVBar]]] = {}
         self._quote_cache: dict[str, Tick] = {}
-        self._inflight_bars: dict[tuple[str, str, str, int], asyncio.Task[tuple[list[OHLCVBar], str]]] = {}
+        self._inflight_bars: dict[tuple[str, str, str], tuple[int, asyncio.Task[tuple[list[OHLCVBar], str]]]] = {}
 
     def start_ws(self, symbols: list[str]) -> None:
         biquote_syms = [
@@ -124,39 +124,46 @@ class MarketDataRouter:
         """Barları getirir ve hangi kaynaktan geldiğini döndürür."""
         norm = normalize_symbol(symbol)
         tf = timeframe.lower()
-        cache_key = (norm, tf, f"{source}:{csv_name or ''}", limit)
+        cache_key = (norm, tf, f"{source}:{csv_name or ''}")
         now = time.time()
 
-        if cache_ttl_seconds > 0 and cache_key in self._bar_cache:
-            ts, cached_bars = self._bar_cache[cache_key]
-            if (now - ts) <= cache_ttl_seconds and cached_bars:
-                bars = cached_bars[:-1] if (closed_only and cached_bars[-1].is_open) else list(cached_bars)
-                return bars, "cache"
+        def _slice_bars(raw_bars: list[OHLCVBar]) -> list[OHLCVBar]:
+            sliced = raw_bars[-limit:] if len(raw_bars) > limit else list(raw_bars)
+            if closed_only and sliced and sliced[-1].is_open:
+                return sliced[:-1]
+            return sliced
 
-        # Singleflight: aynı (symbol, tf, source, limit) için eşzamanlı dış API çağrılarını birleştir
+        if cache_ttl_seconds > 0 and cache_key in self._bar_cache:
+            ts, cached_limit, cached_bars = self._bar_cache[cache_key]
+            if (now - ts) <= cache_ttl_seconds and cached_bars and (
+                cached_limit >= limit or len(cached_bars) >= limit
+            ):
+                return _slice_bars(cached_bars), "cache"
+
+        # Singleflight: aynı (symbol, tf, source) için eşzamanlı dış API çağrılarını birleştir
         if cache_ttl_seconds > 0:
-            existing = self._inflight_bars.get(cache_key)
-            if existing is not None and not existing.done():
-                raw_bars, used_src = await asyncio.shield(existing)
-                out = raw_bars[:-1] if (closed_only and raw_bars and raw_bars[-1].is_open) else list(raw_bars)
-                return out, used_src
+            existing_entry = self._inflight_bars.get(cache_key)
+            if existing_entry is not None:
+                req_limit, existing_task = existing_entry
+                if not existing_task.done() and req_limit >= limit:
+                    raw_bars, used_src = await asyncio.shield(existing_task)
+                    return _slice_bars(raw_bars), used_src
 
             async def _fetch_once() -> tuple[list[OHLCVBar], str]:
                 return await self._fetch_bars_uncached(norm, tf, limit=limit, source=source, csv_name=csv_name, cache_key=cache_key)
 
             task = asyncio.create_task(_fetch_once())
-            self._inflight_bars[cache_key] = task
+            self._inflight_bars[cache_key] = (limit, task)
             try:
                 raw_bars, used_src = await asyncio.shield(task)
             finally:
-                if self._inflight_bars.get(cache_key) is task:
+                cur = self._inflight_bars.get(cache_key)
+                if cur is not None and cur[1] is task:
                     self._inflight_bars.pop(cache_key, None)
-            out = raw_bars[:-1] if (closed_only and raw_bars and raw_bars[-1].is_open) else list(raw_bars)
-            return out, used_src
+            return _slice_bars(raw_bars), used_src
 
         raw_bars, used_src = await self._fetch_bars_uncached(norm, tf, limit=limit, source=source, csv_name=csv_name, cache_key=cache_key)
-        out = raw_bars[:-1] if (closed_only and raw_bars and raw_bars[-1].is_open) else list(raw_bars)
-        return out, used_src
+        return _slice_bars(raw_bars), used_src
 
     async def _fetch_bars_uncached(
         self,
@@ -166,7 +173,7 @@ class MarketDataRouter:
         limit: int,
         source: Literal["auto", "biquote", "yahoo", "csv"],
         csv_name: str | None,
-        cache_key: tuple[str, str, str, int],
+        cache_key: tuple[str, str, str],
     ) -> tuple[list[OHLCVBar], str]:
         now = time.time()
         spec = infer_instrument_spec(norm)
@@ -200,7 +207,9 @@ class MarketDataRouter:
                     used_source = "csv"
 
         if bars:
-            self._bar_cache[cache_key] = (now, list(bars))
+            prev = self._bar_cache.get(cache_key)
+            if prev is None or (now - prev[0]) > 2.0 or limit >= prev[1] or len(bars) >= len(prev[2]):
+                self._bar_cache[cache_key] = (now, limit, list(bars))
             # Quote cache boşsa son mum kapanışıyla yedek bilgi tut (kararlarda tazelik kontrolü ayrıdır)
             if norm not in self._quote_cache:
                 last = bars[-1]
